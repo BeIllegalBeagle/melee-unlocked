@@ -1597,6 +1597,14 @@ std::unordered_set<uint64_t> g_squad_test_seen_swaps;
 void h_log(const char* text) {
   std::string line = text ? text : "";
   while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+  if (line.rfind("css-state: {", 0) == 0) {   // P1's fighter, for the chat line beside the Zelda/Sheik switch
+    int fighter = -1;
+    const size_t p1 = line.find("\"p1\":{");
+    const size_t end = p1 == std::string::npos ? p1 : line.find('}', p1);
+    const size_t at = p1 == std::string::npos ? p1 : line.find("\"fighter\":", p1);
+    if (at != std::string::npos && at < end) fighter = std::atoi(line.c_str() + at + 10);
+    host::g_css_p1_fighter.store(fighter, std::memory_order_relaxed);
+  }
 #if MU_SQUAD
   // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
 #ifdef YOUGAME_AGENT_TEST_HOOK
@@ -5591,7 +5599,7 @@ void write_replay_recording(bool in_background) {
   std::strftime(name, sizeof name, "Game_%Y%m%dT%H%M%S.slp", &tm);
   // This recording is taken from here: a later call (the menu, quitting) does not write it again.
   g_replay_written = true;
-  auto write = [file = std::move(file), dir = host::options.replay_dir, name = std::string(name)]() {
+  auto write = [file = std::move(file), voice = host::voice::replay::record_take(), dir = host::options.replay_dir, name = std::string(name)]() {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     // Exclusive creation prevents quick successive matches (or two clients) from
@@ -5615,6 +5623,7 @@ void write_replay_recording(bool in_background) {
       host::log("replay: %s %s (%zu bytes, %.0f ms)", ok && closed ? "recording written to" : "write failed for",
                 out.string().c_str(), file.size(), ms);
       if (ok && closed) net_trace::replay_saved(out.string().c_str());
+      if (ok && closed) host::voice::replay::save(out.u8string(), voice);
     } else {
       host::log("replay: cannot write %s (error %lu)", out.string().c_str(), GetLastError());
     }
@@ -5852,8 +5861,10 @@ void h_replay_event(uint8_t command, const uint8_t* payload, uint32_t size) {
 #endif
       slippi::spectate::end_game();
     }
-    else if (online)
-      host::log("replay: recording online game %u", g_online_games);
+    else {
+      host::voice::replay::record_begin(std::string());   // the match's voice chat, saved beside the replay when it is written
+      if (online) host::log("replay: recording online game %u", g_online_games);
+    }
     return;
   }
   // Triples (5 or 6 players online) is not recorded yet: its Game End record comes alone, with six
@@ -5873,6 +5884,7 @@ void h_replay_event(uint8_t command, const uint8_t* payload, uint32_t size) {
   if (!g_replay && (!g_replay_stream.active() || g_replay_stream.ended())) return;
   if (!g_replay_stream.append(command, payload, size))
     host::log("replay: cannot record event %02X: %s", command, g_replay_stream.error().c_str());
+  host::voice::replay::record_frame(g_replay_stream.last_frame());
   if (!g_replay && command == 0x39) {
 #if MU_SQUAD
     // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)

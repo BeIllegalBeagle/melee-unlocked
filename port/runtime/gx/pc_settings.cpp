@@ -5260,7 +5260,7 @@ static void draw_chat(RenderOptions& options) {
   f.game_y1 = f.game_y0 + gh;
   const auto scene = slippi::native_practice::snapshot();
   const bool friends_lobby = slippi::arena::css_friends_lobby() && slippi::online::friends_lobby_armed() && yougame::session();
-  f.css = scene.scene_major == 0x08 && scene.scene_minor == 0x00 && (slippi::online::in_online_menus() || friends_lobby);
+  f.css = scene.scene_major == 0x08 && scene.scene_minor == 0x00 && (slippi::online::in_online_menus() || friends_lobby || std::getenv("MELEE_TEST_CHAT_HINT"));   // the test switch: a blocked search still counts
   f.css_user_block = !yougame::session();
   f.many_doors = friends_lobby && !slippi::online::in_online_menus();
   if (!f.css_user_block && !f.many_doors) {
@@ -12862,6 +12862,9 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
     }
     g_settings_gd_list = nullptr;
     ImGui::PopTextWrapPos();
+    // A page that ends on a cursor move (spacing set with SetCursorPos) needs an item after it, or ImGui shows its
+    // "Code uses SetCursorPos() to extend window boundaries" error box over the page (player report: Hjalmar, 11-30).
+    ImGui::Dummy(ImVec2(0.0f, 0.0f));
     ImGui::EndChild();
     ImGui::PopStyleVar(3);
     if (clean_detail_theme || dashboard_detail_theme ||

@@ -612,12 +612,22 @@ bool recomp_available() {
 }
 
 // A processor without AVX2 (or the compatibility build picked by hand) gets the _compat programs.
+std::string exe_version(const std::string& path);   // below
+// A compatibility build is used only when it is this release's: an older one left in the folder by an update that did
+// not ship one (owner 11-30, Bud: a 1.0.48 launcher's Settings came up without 1.0.48's Voice chat) is passed over for
+// this release's own program. A version picked under Versions runs its own folder's files as they are.
+bool compat_current(const std::string& path) {
+  if (!file_exists(path)) return false;
+  if (!g_active_version.empty() || std::string(MELEE_PORT_VERSION) == "dev") return true;
+  const std::string v = exe_version(path);
+  return v.empty() || v == MELEE_PORT_VERSION;
+}
 bool wants_compat_build() { return g_cpu_build == CPU_COMPAT || (g_cpu_build == CPU_AUTO && !cpu_has_avx2()); }
 // The Source Port program in `dir` for this processor: every start (Play, replays, mods) goes
 // through here. Replays started melee_source.exe on any processor, so a player without AVX2 still
 // got the AVX2 message there after Play was fixed (0.9.96 report).
 std::string source_exe_in(const std::string& dir) {
-  if (wants_compat_build() && file_exists(dir + "\\melee_source_compat.exe")) return dir + "\\melee_source_compat.exe";
+  if (wants_compat_build() && compat_current(dir + "\\melee_source_compat.exe")) return dir + "\\melee_source_compat.exe";
   return dir + "\\melee_source.exe";
 }
 
@@ -630,9 +640,9 @@ std::string game_exe() {
     // The Windows Source Port is AVX2 only: on an older processor it refuses to start with an
     // AVX2 message (an i7 3770K player, 0.9.86). Its compatibility build when one ships, else the
     // Static Recomp compatibility build below, which does run there.
-    if (!d.empty() && old_cpu && file_exists(d + "\\melee_source_compat.exe"))
+    if (!d.empty() && old_cpu && compat_current(d + "\\melee_source_compat.exe"))
       return d + "\\melee_source_compat.exe";
-    if (!d.empty() && !(old_cpu && file_exists(active_dir() + "\\melee_port_compat.exe")))
+    if (!d.empty() && !(old_cpu && compat_current(active_dir() + "\\melee_port_compat.exe")))
       return d + "\\melee_source.exe";
   }
 #ifdef MELEE_NO_SLIPPI
@@ -645,7 +655,7 @@ std::string game_exe() {
   const bool want_compat = old_cpu;
   const std::string stem = "melee_port";
   const std::string dir = active_dir();
-  if (want_compat && file_exists(dir + "\\" + stem + "_compat.exe"))
+  if (want_compat && compat_current(dir + "\\" + stem + "_compat.exe"))
     return dir + "\\" + stem + "_compat.exe";
   if (file_exists(dir + "\\" + stem + ".exe")) return dir + "\\" + stem + ".exe";
   if (!g_active_version.empty()) return dir + "\\" + stem + ".exe";
@@ -2149,12 +2159,16 @@ void choose_rail_image() {
 // `tab` names the tab the window opens on ("mods" from the Mods page's "Choose skins"); empty keeps
 // the panel's own start. A window already waiting in standby cannot change its tab, so a tab request
 // starts a fresh one.
+bool game_exe_version_mismatch(const std::string& exe);   // below
 void open_settings(const std::string& tab) {
   if (g_playing) return;
   g_game_exe = game_exe();
   if (!file_exists(g_game_exe)) {
     select_tab(1); refresh_updater(); start_build(); return;
   }
+  // Settings from another release's program shows that release's pages (owner 11-30, Bud: no Voice chat on 1.0.48):
+  // said, as Play says it, instead of opened.
+  if (game_exe_version_mismatch(g_game_exe)) return;
   if (!tab.empty()) settings_standby_stop();
   if (g_settings_standby && WaitForSingleObject(g_settings_standby, 0) == WAIT_TIMEOUT && g_settings_standby_exe == g_game_exe) {
     AllowSetForegroundWindow(GetProcessId(g_settings_standby));
@@ -2311,15 +2325,23 @@ std::string exe_version(const std::string& path) {
 // A game program from another release beside this launcher (one report: a 0.8.63 melee_source.exe
 // left in a 0.8.97 folder) stops at once because its game library refuses it. Say which file and
 // what to do instead of starting it. A version picked under Versions runs its own folder's files.
+void test_action(const char* what);   // below
 bool game_exe_version_mismatch(const std::string& exe) {
   if (!g_active_version.empty() || std::string(MELEE_PORT_VERSION) == "dev") return false;
   const std::string found = exe_version(exe);
   if (found.empty() || found == MELEE_PORT_VERSION) return false;
   const std::string name = exe.substr(exe.find_last_of("\\/") + 1);
-  const std::string text = name + " in this folder is version " + found + ", but this launcher is version " MELEE_PORT_VERSION
-      ". An update did not replace it (the file was in use, or antivirus held it).\n\nClose the game and the launcher, then "
-      "extract the whole " MELEE_PORT_VERSION " release zip over this folder again.";
-  centered_box(g_main, widen(text).c_str(), L"Melee Unlocked Launcher", MB_OK | MB_ICONWARNING);
+  // Repaired, not just reported (owner 11-30, Bud: a 1.0.48 launcher ran an older game, so Settings had no Voice
+  // chat): this release is downloaded again and every file put back; settings, saves and replays stay.
+  log_line("repair: %s is version %s, this launcher %s; downloading this release again", name.c_str(), found.c_str(), MELEE_PORT_VERSION);
+  if (g_launcher_test) { test_action(("repair: " + name + " " + found).c_str()); return true; }
+  g_install_requested = true;   // refresh_updater installs it the moment the check finds it
+  host::updater::check(MELEE_PORT_VERSION, true);
+  refresh_updater();
+  const std::string text = name + " in this folder is version " + found + ", not " MELEE_PORT_VERSION
+      ". The launcher is downloading " MELEE_PORT_VERSION " again and puts every file back; your settings, saves and "
+      "replays stay. Press Play when it is done.";
+  centered_box(g_main, widen(text).c_str(), L"Melee Unlocked Launcher", MB_OK | MB_ICONINFORMATION);
   return true;
 }
 
@@ -2391,7 +2413,7 @@ void start_game() {
 std::string static_recomp_exe() {
   const bool want_compat = g_cpu_build == CPU_COMPAT || (g_cpu_build == CPU_AUTO && !cpu_has_avx2());
   const std::string dir = active_dir();
-  if (want_compat && file_exists(dir + "\\melee_port_compat.exe")) return dir + "\\melee_port_compat.exe";
+  if (want_compat && compat_current(dir + "\\melee_port_compat.exe")) return dir + "\\melee_port_compat.exe";
   return dir + "\\melee_port.exe";
 }
 void launch_game_now() {
@@ -3075,6 +3097,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               for (int i = 0; i <= n; ++i) { PostMessageW(m, WM_KEYDOWN, VK_DOWN, 1); Sleep(40); }
               PostMessageW(m, WM_KEYDOWN, VK_RETURN, 1); Sleep(400);
             }
+            else if (op == "settings") { SendMessageW(g_main, WM_APP + 79, 0, 0); Sleep(300); }   // the Settings start's checks, logged
             else if (op == "quit") { PostMessageW(g_main, WM_CLOSE, 0, 0); break; }
           }
           log("done");
@@ -3140,6 +3163,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP + 41: place_play_children(); capture_test_client(hwnd, "launcher-capture.bmp"); return 0;
     case WM_APP + 73: { std::unique_ptr<std::string> name((std::string*)lp); capture_test_client(hwnd, name->c_str()); return 0; }   // script: capture
     case WM_APP + 74: apply_look((int)wp); return 0;   // script: look
+    case WM_APP + 79: {   // script: settings (which program it would open, and its version check)
+      g_game_exe = game_exe();
+      if (!game_exe_version_mismatch(g_game_exe)) test_action(("settings opens " + g_game_exe.substr(g_game_exe.find_last_of("\/") + 1)).c_str());
+      return 0;
+    }
     case WM_APP + 90:   // the settings window left nothing in front: the launcher again (the controller drives it)
       if (!IsIconic(hwnd)) { SetForegroundWindow(hwnd); BringWindowToTop(hwnd); }
       return 0;
