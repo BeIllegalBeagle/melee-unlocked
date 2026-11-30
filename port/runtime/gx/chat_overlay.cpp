@@ -792,15 +792,19 @@ void frame(const Frame& f) {
     // scale (owner 11-29: Grizzly's wide screen had this line ~100 px left, on the name plate's frame).
     const auto X = [&](float x) { return f.wide ? f.game_x0 + gw * 0.5f + (x - 720.0f) * u : f.game_x0 + (x - 63.0f) * gw / 1314.0f; };
     const float lift = sheik_lift(f) * u;
-    static const char* const kOpens = "Chat opens when you're matched";
-    // The plate ends where it always did, short of the select's right column ("Slippi Unranked"); the words are set
-    // small enough to fit inside it (they ran past its end, owner 11-30).
-    const float x0 = X(508), x1 = X(835);
-    const float full = 19.0f * u, room = x1 - x0 - 24.0f * u, wide = practice_menu::text_width(full, kOpens);
-    const float px = wide > room && wide > 0 ? full * room / wide : full;
-    const float y0 = f.game_y0 + 961.0f * u - lift, y1 = f.game_y0 + 1008.0f * u - lift;
-    name_plate(x0, y0, x1, y1, u);
-    practice_menu::text(dl(), x0 + 12.0f * u, y0 + (y1 - y0 - px) * 0.5f, px, kGrey, kOpens, 0.0f, true);
+    // Owner 11-30: native, as the select's own "Slippi Unranked" lines are (the game's letters, its white, its drop
+    // shadow, no box), two lines at their size, the lower one's letters ending on the card's bottom edge, and never
+    // past the start of the right column (X 835).
+    static const char* const kLines[2] = {"Chat opens when", "you're matched"};
+    const float x0 = X(520), x1 = X(835);
+    float px = 25.0f * u;
+    const float widest = std::max(practice_menu::text_width(px, kLines[0]), practice_menu::text_width(px, kLines[1]));
+    if (widest > x1 - x0 && widest > 0) px *= (x1 - x0) / widest;
+    const float line = px * 1.62f;   // the right column's line spacing
+    const float bottom = f.game_y0 + 1003.0f * u - lift;   // the card's bottom edge
+    const float y1 = bottom - px * 0.86f, y0 = y1 - line;
+    practice_menu::text(dl(), x0, y0, px, IM_COL32(236, 238, 244, 255), kLines[0], 0.0f, true);
+    practice_menu::text(dl(), x0, y1, px, IM_COL32(236, 238, 244, 255), kLines[1], 0.0f, true);
     return;
   }
   practice_menu::font_ensure();

@@ -3165,7 +3165,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP + 74: apply_look((int)wp); return 0;   // script: look
     case WM_APP + 79: {   // script: settings (which program it would open, and its version check)
       g_game_exe = game_exe();
-      if (!game_exe_version_mismatch(g_game_exe)) test_action(("settings opens " + g_game_exe.substr(g_game_exe.find_last_of("\/") + 1)).c_str());
+      if (!game_exe_version_mismatch(g_game_exe)) test_action(("settings opens " + g_game_exe.substr(g_game_exe.find_last_of("\\/") + 1)).c_str());
       return 0;
     }
     case WM_APP + 90:   // the settings window left nothing in front: the launcher again (the controller drives it)
