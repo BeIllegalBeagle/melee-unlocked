@@ -778,35 +778,8 @@ void frame(const Frame& f) {
   }
   if (f.css && !v.settings.css_show) return;   // the player hid chat on the select
   if (v.settings.mode == chat::kOff) return;
-  if (!v.available && v.typers.empty()) {
-    // The online select with nobody connected yet (searching alone): the input line's place stays, saying when
-    // it opens (owner 11-29: "why don't I see chat?"). Nothing to type into until a match or a room.
-    if (!f.css || f.many_doors) return;
-    // Only a YouGame search (owner 11-29): Slippi's and Both Unranked can pair with Slippi Dolphin, which has no
-    // chat, so no promise of one there.
-    static const bool test_hint = std::getenv("MELEE_TEST_CHAT_HINT") != nullptr;   // test runs: no search starts (looks only, so allowed in YouGame sessions)
-    if (yougame::menu_service() != 1 && !test_hint) return;
-    practice_menu::font_ensure();
-    const float u = gh / 1080.0f;
-    // True 16:9 widens the select around its middle, its pieces where they were from the middle at the height's
-    // scale (owner 11-29: Grizzly's wide screen had this line ~100 px left, on the name plate's frame).
-    const auto X = [&](float x) { return f.wide ? f.game_x0 + gw * 0.5f + (x - 720.0f) * u : f.game_x0 + (x - 63.0f) * gw / 1314.0f; };
-    const float lift = sheik_lift(f) * u;
-    // Owner 11-30: native, as the select's own "Slippi Unranked" lines are (the game's letters, its white, its drop
-    // shadow, no box), two lines at their size, the lower one's letters ending on the card's bottom edge, and never
-    // past the start of the right column (X 835).
-    static const char* const kLines[2] = {"Chat opens when", "you're matched"};
-    const float x0 = X(520), x1 = X(835);
-    float px = 25.0f * u;
-    const float widest = std::max(practice_menu::text_width(px, kLines[0]), practice_menu::text_width(px, kLines[1]));
-    if (widest > x1 - x0 && widest > 0) px *= (x1 - x0) / widest;
-    const float line = px * 1.62f;   // the right column's line spacing
-    const float bottom = f.game_y0 + 1003.0f * u - lift;   // the card's bottom edge
-    const float y1 = bottom - px * 0.86f, y0 = y1 - line;
-    practice_menu::text(dl(), x0, y0, px, IM_COL32(236, 238, 244, 255), kLines[0], 0.0f, true);
-    practice_menu::text(dl(), x0, y1, px, IM_COL32(236, 238, 244, 255), kLines[1], 0.0f, true);
-    return;
-  }
+  // No chat yet (nobody connected): nothing at all (owner 11-30: no "Chat opens when you're matched" line).
+  if (!v.available && v.typers.empty()) return;
   practice_menu::font_ensure();
   const float size_k = v.settings.feed_size == 0 ? 0.86f : v.settings.feed_size == 2 ? 1.22f : 1.0f;
   const float px = 19.0f * u * size_k;
