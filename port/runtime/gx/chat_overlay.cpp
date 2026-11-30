@@ -792,10 +792,12 @@ void frame(const Frame& f) {
     // scale (owner 11-29: Grizzly's wide screen had this line ~100 px left, on the name plate's frame).
     const auto X = [&](float x) { return f.wide ? f.game_x0 + gw * 0.5f + (x - 720.0f) * u : f.game_x0 + (x - 63.0f) * gw / 1314.0f; };
     const float lift = sheik_lift(f) * u;
-    const float px = 19.0f * u;
     static const char* const kOpens = "Chat opens when you're matched";
-    // The plate fits its words (they ran past its end at every size).
-    const float x0 = X(508), x1 = std::max(X(835), x0 + 24.0f * u + practice_menu::text_width(px, kOpens));
+    // The plate ends where it always did, short of the select's right column ("Slippi Unranked"); the words are set
+    // small enough to fit inside it (they ran past its end, owner 11-30).
+    const float x0 = X(508), x1 = X(835);
+    const float full = 19.0f * u, room = x1 - x0 - 24.0f * u, wide = practice_menu::text_width(full, kOpens);
+    const float px = wide > room && wide > 0 ? full * room / wide : full;
     const float y0 = f.game_y0 + 961.0f * u - lift, y1 = f.game_y0 + 1008.0f * u - lift;
     name_plate(x0, y0, x1, y1, u);
     practice_menu::text(dl(), x0 + 12.0f * u, y0 + (y1 - y0 - px) * 0.5f, px, kGrey, kOpens, 0.0f, true);
