@@ -472,6 +472,8 @@ extern std::atomic<bool> g_cpu_20xx;
 // P1's fighter on the character select (CSS id, -1 none), from the game's css-state line: Zelda (18) and Sheik (19)
 // bring the game's Zelda/Sheik switch beside the card, and the chat line steps above it (owner 11-30, Furby).
 extern std::atomic<int> g_css_p1_fighter;
+// Settings > Hide player names in replays (owner 11-30): a replay plays with no names or name tags.
+extern std::atomic<bool> g_replay_hide_names;
 // "Freeze Final Destination" (Game tab, both engines): Final Destination's background stays on its
 // first form. On the Static Recomp apply_freeze_final_destination() reads this once per frame.
 extern std::atomic<bool> g_freeze_fd;

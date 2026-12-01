@@ -2627,7 +2627,10 @@ void load_pc_settings(RenderOptions& options, int& volume) {
       else if (key == "lowspec_look") lowspec_look = value == "1";
       else if (key == "lightweight") { int n = std::atoi(value.c_str()); if (n >= 0 && n < kLightweightLevels) options.lightweight = n; }
       else if (key == "inputoverlay") options.input_overlay = value == "1";
-      else if (key == "clean_replays") options.clean_replays = value == "1";
+      else if (key == "clean_replays" || key == "replay_hide_names") {   // one branch: the chain is at MSVC's nesting limit
+        if (key == "clean_replays") options.clean_replays = value == "1";
+        else host::g_replay_hide_names.store(value == "1", std::memory_order_relaxed);
+      }
       else if (key == "labview") options.lab_view = value == "1";
       else if (key == "labskipscene") options.lab_skip_scene = value != "0";
       // Settings saved before the overlay could show several ports name a single port number.
@@ -5438,6 +5441,7 @@ static bool write_settings_file_impl(const SettingsState& state, const RenderOpt
        << "\nmatchmakinghint " << (options.matchmaking_hint ? 1 : 0) << "\npracticestyle " << options.practice_style << "\npracticechord " << std::hex << options.practice_chord << std::dec << "\npracticeopens " << options.practice_opens
        << "\ninputoverlay " << options.input_overlay << "\ninputoverlayports " << options.input_overlay_ports
        << "\nclean_replays " << (options.clean_replays ? 1 : 0)
+       << "\nreplay_hide_names " << (host::g_replay_hide_names.load(std::memory_order_relaxed) ? 1 : 0)
        << "\nlabview " << options.lab_view << "\nlabskipscene " << options.lab_skip_scene
        << "\ninputoverlayhideborder " << options.input_overlay_hide_border
        << "\ninputoverlayvalues " << options.input_overlay_values
@@ -9408,7 +9412,13 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
     if (host::audio_running()) g_volume = host::audio_volume();
     // Moving only this slider did not mark the settings as changed, so the new volume was not saved
     // and the next start came back at the old one.
-    if (settings_slider("Volume", &g_volume, 0, 100, "%d%%")) { host::audio_set_volume(g_volume); changed = true; }
+    if (settings_slider("Game volume (fighters and effects)", &g_volume, 0, 100, "%d%%")) { host::audio_set_volume(g_volume); changed = true; }
+    {
+      // Voice chat's own volume beside the game's (owner 11-30: "independent slider for fighter volume and voice
+      // chat"): the same setting as Voice chat > Voices volume below; neither moves the other.
+      host::voice::Settings vs = host::voice::settings();
+      if (settings_slider("Voice chat volume", &vs.volume, 0, 200, "%d%%")) { host::voice::configure(vs); changed = true; }
+    }
     state.volume = g_volume;
     if (media_plugin) {   // the SHFFL plugin's own rows (host/mu_plugin.h)
       ImGui::Spacing();
@@ -12490,6 +12500,12 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
       ImGui::SetTooltip("While a replay plays, nothing is drawn over the game: no controller or input display,\n"
                         "frame rate, graphs, notices, hitboxes or combo counter, and the replay bar starts hidden\n"
                         "(H shows it; every key still works). For tournament VODs and clips.");
+    {
+      bool hide = host::g_replay_hide_names.load(std::memory_order_relaxed);
+      if (settings_toggle("Hide player names in replays", &hide)) { host::g_replay_hide_names.store(hide, std::memory_order_relaxed); changed = true; }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Replays play with no player names or name tags under the damage. Applies from the next replay.");
+    }
     changed |= settings_toggle("Show player nicknames above fighters", &options.show_player_nicknames);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Shows each online player's name at Melee's player-tag anchor. Local display only.");
     changed |= settings_toggle("Show the \"Settings: F1\" reminder in menus", &options.settings_hint);

@@ -242,13 +242,14 @@ static void speaker_build(void)
     speaker_built = 1;
 }
 
-static void speaker_draw(HSD_Text* text, int slot, float x, float y)
+static void speaker_draw(HSD_Text* text, int slot, float x, float y, float tag_half)
 {
     static const float uv[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
     static const GXColor port_colour[4] = { { 240, 60, 60, 255 }, { 70, 120, 255, 255 }, { 255, 215, 40, 255 }, { 60, 205, 80, 255 } };
     const float ws = mu_widescreen() ? 0.26952344f / 0.4f : 1.0f;
     const float side = 17.0f;                                  /* 480 units */
-    const float cx = x, cy = y + ROBOT_DY - ROBOT_HEIGHT * 0.5f - 3.0f - side * 0.5f;   /* over the letters */
+    /* Owner 11-30: never over the fighter or the DEV letters: right of the tag, on the letters' line. */
+    const float cx = x + (tag_half + 2.0f + side * 0.5f) * ws, cy = y + ROBOT_DY;
     GXTexObj tex;
     int i;
     if (!speaker_built) speaker_build();
@@ -283,15 +284,16 @@ void mu_pro_tag_robot_draw(void* object)
         float x = 0.0f, y = 0.0f, dx = 0.0f, width = 0.0f, u, half, cx, cy;
         float ws;
         if (Player_GetPlayerSlotType(slot) == Gm_PKind_NA) continue;
-        if (mu_player_voice(slot) && mu_nametag_position(slot, &x, &y)) {   /* talking: the speaker over the tag */
-            speaker_draw(text, slot, x, y);
-            state_set = 0;
-        }
-        if (!mu_nametag_position(slot, &x, &y) || !mu_pro_tag_icon(slot, &dx, &width) || width <= 0.0f) continue;
-        if (mu_player_badge(slot) == 1) {   /* the developer: DEV, no robot */
-            dev_tag_draw(text, x, y, dx, width);
-            state_set = 0;   /* the robot's texture and colour are set again for the next slot */
-            continue;
+        if (!mu_nametag_position(slot, &x, &y)) continue;
+        {
+            const int icon = mu_pro_tag_icon(slot, &dx, &width) && width > 0.0f;
+            const int dev = mu_player_badge(slot) == 1;
+            /* The developer's DEV always shows (owner 11-30), with the icon's room or, without one, a tag's usual room. */
+            const float room_dx = icon ? dx : 6.0f, room_w = icon ? width : 12.0f;
+            const float tag_half = dev ? (2.0f * room_dx + room_w) * 0.5f : (icon ? dx + width : 8.0f);
+            if (dev) { dev_tag_draw(text, x, y, room_dx, room_w); state_set = 0; }
+            if (mu_player_voice(slot)) { speaker_draw(text, slot, x, y, tag_half); state_set = 0; }   /* talking */
+            if (dev || !icon) continue;   /* the developer: DEV, no robot; no icon room: no robot */
         }
         /* The name sits half the robot's room left of the tag's point; the robot's middle is half the
          * name plus half its room right of the name's middle: the tag's point plus half the name. */
