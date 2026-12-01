@@ -290,7 +290,7 @@ void mu_pro_tag_robot_draw(void* object)
             const int dev = mu_player_badge(slot) == 1;
             /* The developer's DEV always shows (owner 11-30), with the icon's room or, without one, a tag's usual room. */
             const float room_dx = icon ? dx : 6.0f, room_w = icon ? width : 12.0f;
-            const float tag_half = dev ? (2.0f * room_dx + room_w) * 0.5f : (icon ? dx + width : 8.0f);
+            const float tag_half = dev ? (2.0f * room_dx + room_w) * 0.5f : (icon ? dx + width : 24.0f);   /* "P2" is about 30 units wide with its shadow */
             if (dev) { dev_tag_draw(text, x, y, room_dx, room_w); state_set = 0; }
             if (mu_player_voice(slot)) { speaker_draw(text, slot, x, y, tag_half); state_set = 0; }   /* talking */
             if (dev || !icon) continue;   /* the developer: DEV, no robot; no icon room: no robot */
