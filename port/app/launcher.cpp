@@ -2364,6 +2364,22 @@ bool pick_on_disc() {
                                     &g_mod_launch_kind, &g_mod_launch_engine);
 }
 void start_game() {
+  // Every YouGame match goes through this launcher's own sign-in (owner 11-30: "it really needs to stop caring where
+  // you launched it from"). YouGame keeps players who started from the YouGame app apart from players who started
+  // from a launcher, so a launcher holding only the app's account put the player on the app's side, and friends on
+  // the launcher's side were refused both ways. Play opens the launcher's own sign-in once; it is kept afterwards.
+  {
+    const launcher::yougame::Account a = launcher::yougame::account();
+    if (a.signed_in && a.app && !vanilla_active() && !test_scripted()) {
+      log_line("yougame: Play: only the YouGame app's account here; the launcher's own sign-in opens once so matches go the same way for everyone");
+      if (GetTickCount64() - g_yg_closed_at < 1500) return;
+      if (g_yg_connecting.exchange(true)) { launcher::yougame::web::raise_sign_in(); return; }
+      centered_box(g_main, launcher::lang::txw(L"Sign in to YouGame here once, so your matches can find every player. "
+                                                L"After that, Play starts the game.").c_str(), L"YouGame", MB_OK | MB_ICONINFORMATION);
+      yougame_sign_in_thread(false);
+      return;
+    }
+  }
   if (test_scripted()) {   // test runs: what Play would start, logged instead of started
     if (pick_on_disc()) {   // the disc mod switched On, as PLAY would start it
       test_action(("start_game mod " + g_mod_launch_kind + " on " + g_mod_launch_engine + ": " + g_mod_launch_iso).c_str());
