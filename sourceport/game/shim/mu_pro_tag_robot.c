@@ -17,6 +17,7 @@ int mu_player_voice(int slot);                                /* shim/mu_entry.c
 #define ROBOT_SIZE 64            /* texels a side */
 #define ROBOT_SPAN 12.0f         /* the picture's side in robot units; the robot is 11.2 wide */
 #define ROBOT_TOP (-6.325f)      /* the picture's top edge in robot units (the robot is centred in it) */
+#define ARROW_DY (-12.0f)        /* the tag's arrow's middle above the tag's point, 480 units */
 #define ROBOT_DY (-32.8f)        /* the robot's middle above the tag's point, 480 units: the letters' middle (measured) */
 #define ROBOT_HEIGHT 14.5f       /* at most the letters' height, 480 units (ten robot units) */
 
@@ -247,9 +248,10 @@ static void speaker_draw(HSD_Text* text, int slot, float x, float y, float tag_h
     static const float uv[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
     static const GXColor port_colour[4] = { { 240, 60, 60, 255 }, { 70, 120, 255, 255 }, { 255, 215, 40, 255 }, { 60, 205, 80, 255 } };
     const float ws = mu_widescreen() ? 0.26952344f / 0.4f : 1.0f;
-    const float side = 17.0f;                                  /* 480 units */
-    /* Owner 11-30: never over the fighter or the DEV letters: right of the tag, on the letters' line. */
-    const float cx = x + (tag_half + 2.0f + side * 0.5f) * ws, cy = y + ROBOT_DY;
+    const float side = 21.0f;                                  /* 480 units: covers the arrow */
+    /* Owner 11-30: in the tag's arrow's place, centred under the letters, whatever the tag says. */
+    const float cx = x, cy = y + ARROW_DY;
+    (void) tag_half;
     GXTexObj tex;
     int i;
     if (!speaker_built) speaker_build();
