@@ -11166,6 +11166,14 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
         }
         ImGui::SetNextItemWidth(220.0f);
         chat_changed |= settings_toggle("Show chat on the select", &cs.css_show);
+        {
+          static const char* const opens[] = {"Z + D-pad Up", "L + Z + D-pad Up", "Off"};
+          ImGui::SetNextItemWidth(220.0f);
+          chat_changed |= settings_combo("Controller opens chat", &cs.pad_open, opens, 3);
+          if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The buttons that open a controller's chat keyboard. In a match they are held for half a second.\n"
+                              "Off: a controller never opens it (the PC keyboard still does).");
+        }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: nothing of chat shows on the online select, and Y and U do nothing there.\nOn the select, Ctrl+H or a controller's Z + D-pad Down hides and shows it too.\nIn matches chat stays as set above. Chat Off (above) turns it off everywhere.");
         ImGui::SetNextItemWidth(220.0f);
         chat_changed |= settings_combo("Chat on the select", &cs.css_place, css_places, 3);
