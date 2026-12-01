@@ -193,6 +193,7 @@ bool is_hot(int act, int arg) { return g_hot >= 0 && g_hot_act == act && g_hot_a
 // The press (owner 11-30: every button goes down when pressed, lifelike): the pressed item's pixels sink and
 // darken in 60 ms, stay down while the button is held, and spring back in 140 ms after it is let go.
 constexpr UINT_PTR kPressTimer = 8;
+bool g_press_script = false;   // a test script's held press (no real button is down)
 int g_press_act = -1, g_press_arg = 0; bool g_press_held = false;
 ULONGLONG g_press_t0 = 0, g_release_t0 = 0; double g_release_from = 0;
 double press_depth() {
@@ -920,7 +921,11 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
       if (!IsRectEmpty(&g_tag_rect) && launcher::yglobby::tag_animating() && tag_should_move()) { SetTimer(w, kTagTimer, 50, nullptr); InvalidateRect(w, &g_tag_rect, FALSE); }
       break;
     case WM_TIMER:
-      if (wp == kPressTimer) { if (press_depth() <= 0) KillTimer(w, wp); InvalidateRect(w, nullptr, FALSE); return 0; }
+      if (wp == kPressTimer) {
+        if (g_press_held && !g_press_script && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) press_release();
+        if (!g_press_held && press_depth() <= 0) KillTimer(w, wp);
+        InvalidateRect(w, nullptr, FALSE); return 0;
+      }
       if (wp == kTagTimer) { if (tag_should_move()) InvalidateRect(w, &g_tag_rect, FALSE); else KillTimer(w, wp); return 0; }
       KillTimer(w, wp); InvalidateRect(w, nullptr, FALSE); return 0;
     case WM_APP + 1: InvalidateRect(w, nullptr, FALSE); return 0;   // the lobby's worker learned something
@@ -957,7 +962,11 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
       for (int i = (int)g_hits.size() - 1; i >= 0; --i) if (PtInRect(&g_hits[i].r, p)) {
         const int pa = g_hits[i].act, pg = g_hits[i].arg;
         g_press_act = pa; g_press_arg = pg; g_press_held = true; g_press_t0 = GetTickCount64();
-        SetCapture(w); InvalidateRect(w, nullptr, FALSE); UpdateWindow(w);   // it shows going down before what it opens
+        // No mouse capture (player report 11-30: Create room did nothing): a menu the button opens needs the mouse.
+        // The press lets go on the button-up, or on its timer once the button is no longer down.
+        g_press_script = (wp & 0x4000) != 0;
+        SetTimer(w, kPressTimer, 15, nullptr);
+        InvalidateRect(w, nullptr, FALSE); UpdateWindow(w);   // it shows going down before what it opens
         act(pa, pg);
         if (!(wp & 0x4000) && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) { press_release(); if (GetCapture() == w) ReleaseCapture(); }   // a menu took the release
         InvalidateRect(w, nullptr, FALSE);

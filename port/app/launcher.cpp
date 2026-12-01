@@ -2503,7 +2503,11 @@ void launch_game_now() {
   // the app's channel as well, as with the extension on. With the bridge alone it named nobody and the game asked for
   // a second sign-in the player had already done (owner 11-29: "i never want to see this again").
   const bool via_app = launcher::yougame::account().signed_in && launcher::yougame::account().app && launcher::yougame::listed_current();
-  const bool hybrid = !vanilla_active() && (launcher::yougame::extension() || via_app);
+  // Owner 11-30: "when i launch without yougame extension it still shows up". The switch decides alone: unticked is
+  // no app channel and no extension, even when the account came from the YouGame app (matches then use the
+  // launcher's own sign-in). via_app is kept for the log.
+  const bool hybrid = !vanilla_active() && launcher::yougame::extension();
+  if (via_app && !hybrid) log_line("yougame: extension off: the YouGame app's account is not used; matches use this launcher's sign-in");
   // The extension needs this launcher's YouGame app (production since 0.9.993). Without it (only YouGame Staging
   // on the computer, player report 11-21) the player is told once a session and offered the download page; the
   // other environment's running app is never taken for it (it used to count as "running" and nothing happened).

@@ -1889,7 +1889,12 @@ void create_room(bool is_public) {
     AppendMenuW(menu, MF_STRING, 1, L"2v2");
     AppendMenuW(menu, MF_STRING, 2, L"3v3");
     POINT point{}; GetCursorPos(&point);
+    // The pressed-button look (1.0.48) acts on the press while holding the mouse: a menu opened then closed at once
+    // and Create room did nothing (player report 11-30). Let go of the mouse and be in front first.
+    ReleaseCapture();
+    if (g_owner) SetForegroundWindow(g_owner);
     want = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, point.x, point.y, 0, g_owner, nullptr);
+    if (g_owner) PostMessageW(g_owner, WM_NULL, 0, 0);
     DestroyMenu(menu);
     if (!want) return;
   }
