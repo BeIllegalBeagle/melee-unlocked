@@ -8,6 +8,47 @@
 #include <melee/pl/player.h>
 #include <sysdolphin/baselib/gobj.h>
 #include <sysdolphin/baselib/sislib.h>
+#include <sysdolphin/baselib/jobj.h>
+int mu_nametag_position(int slot, float* x, float* y);   /* if/ifnametag.c */
+
+/* The name tag's 3D model for a slot: the GX link 9 object at the tag's point (its array is ifnametag.c's own). */
+static HSD_JObj* tag_model(int slot)
+{
+    float x = 0.0f, y = 0.0f;
+    HSD_GObj* it;
+    if (HSD_GObjGXLinkHead == NULL || !mu_nametag_position(slot, &x, &y)) return NULL;
+    for (it = HSD_GObjGXLinkHead[9]; it != NULL; it = it->next_gx) {
+        HSD_JObj* j = it->hsd_obj;
+        if (j != NULL && j->translate.x == x && -j->translate.y == y) return j;
+    }
+    return NULL;
+}
+
+/* The tag's arrow: the lowest joint of its model (the letters sit above it). While the player talks the speaker
+ * takes its place, so the arrow is hidden (owner 11-30), and shown again after. */
+static HSD_JObj* tag_arrow(HSD_JObj* root)
+{
+    HSD_JObj* stack[64];
+    HSD_JObj* best = NULL;
+    int n = 0;
+    if (root == NULL || root->child == NULL) return NULL;
+    stack[n++] = root->child;
+    while (n > 0) {
+        HSD_JObj* j = stack[--n];
+        if (j != root->child && j->child == NULL && (best == NULL || j->translate.y < best->translate.y)) best = j;
+        if (j->next != NULL && n < 63) stack[n++] = j->next;
+        if (j->child != NULL && n < 63) stack[n++] = j->child;
+    }
+    return best;
+}
+static HSD_JObj* hidden_arrow[4];
+static void tag_arrow_show(int slot, int show)
+{
+    HSD_JObj* arrow = show ? hidden_arrow[slot] : tag_arrow(tag_model(slot));
+    if (arrow == NULL) return;
+    if (show) { HSD_JObjClearFlags(arrow, JOBJ_HIDDEN); hidden_arrow[slot] = NULL; }
+    else { HSD_JObjSetFlags(arrow, JOBJ_HIDDEN); hidden_arrow[slot] = arrow; }
+}
 
 int mu_nametag_position(int slot, float* x, float* y);        /* if/ifnametag.c: the tag, 640x480 units */
 int mu_pro_tag_icon(int slot, float* dx, float* width);       /* if/ifnametag.c: the room left for the robot */
@@ -250,7 +291,7 @@ static void speaker_draw(HSD_Text* text, int slot, float x, float y, float tag_h
     const float ws = mu_widescreen() ? 0.26952344f / 0.4f : 1.0f;
     const float side = 21.0f;                                  /* 480 units: covers the arrow */
     /* Owner 11-30: in the tag's arrow's place, centred under the letters, whatever the tag says. */
-    const float cx = x, cy = y + ARROW_DY;
+    const float cx = x - 3.0f * ws, cy = y + ARROW_DY;   /* the waves make the picture right-heavy: centred by eye */
     (void) tag_half;
     GXTexObj tex;
     int i;
@@ -294,7 +335,8 @@ void mu_pro_tag_robot_draw(void* object)
             const float room_dx = icon ? dx : 6.0f, room_w = icon ? width : 12.0f;
             const float tag_half = dev ? (2.0f * room_dx + room_w) * 0.5f : (icon ? dx + width : 24.0f);   /* "P2" is about 30 units wide with its shadow */
             if (dev) { dev_tag_draw(text, x, y, room_dx, room_w); state_set = 0; }
-            if (mu_player_voice(slot)) { speaker_draw(text, slot, x, y, tag_half); state_set = 0; }   /* talking */
+            if (mu_player_voice(slot)) { tag_arrow_show(slot, 0); speaker_draw(text, slot, x, y, tag_half); state_set = 0; }   /* talking */
+            else if (hidden_arrow[slot] != NULL) tag_arrow_show(slot, 1);
             if (dev || !icon) continue;   /* the developer: DEV, no robot; no icon room: no robot */
         }
         /* The name sits half the robot's room left of the tag's point; the robot's middle is half the
