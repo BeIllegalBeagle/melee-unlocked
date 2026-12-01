@@ -1040,7 +1040,23 @@ HICON stock_icon(int character, int px) {
   if (!icon) icon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(100 + character), IMAGE_ICON, px, px, LR_DEFAULTCOLOR);
   return icon;
 }
-void stock(HDC dc, int character, int x, int y, int px) {
+void stock(HDC dc, int character, int x, int y, int px, const std::wstring& name = std::wstring()) {
+  // No main known and a name: the name's first letter on a colour of its own (owner 11-30: rows of grey heads).
+  // YouGame gives games names and usernames, never pictures (its SDK guide), so this is the picture for most players.
+  if (character < 0 && !name.empty()) {
+    static const COLORREF kHues[8] = {RGB(0xE0, 0x5A, 0x4E), RGB(0xE8, 0x9B, 0x3A), RGB(0xC9, 0xB0, 0x2E), RGB(0x4F, 0xB5, 0x6A),
+                                      RGB(0x36, 0xA9, 0xB8), RGB(0x4C, 0x7F, 0xE0), RGB(0x8E, 0x63, 0xD9), RGB(0xD0, 0x5C, 0xA8)};
+    unsigned h = 2166136261u;
+    for (wchar_t c : name) h = (h ^ (unsigned)towlower(c)) * 16777619u;
+    fill(dc, rc(x, y, S(px), S(px)), kHues[h % 8], px / 2);
+    wchar_t first = 0;
+    for (wchar_t c : name) if (iswalnum(c)) { first = towupper(c); break; }
+    if (first) {
+      HFONT f = make_font(std::max(9, px * 11 / 20), FW_BOLD, L"Segoe UI");
+      text(dc, std::wstring(1, first), rc(x, y, S(px), S(px)), f, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE); DeleteObject(f);
+    }
+    return;
+  }
   if (character < 0) {   // YouGame does not say who a player mains: a plain avatar
     fill(dc, rc(x, y, S(px), S(px)), RGB(0x2B, 0x36, 0x52), px / 2);
     HFONT f = make_font(std::max(9, px * 2 / 3), FW_NORMAL, L"Segoe MDL2 Assets");
@@ -1126,7 +1142,7 @@ void header(HDC dc, const Data& d, int W) {
     badge(dc, my_tier_of(d), right - bw, S(23), 30); right -= bw + S(8);
     text(dc, d.me.name, rc(right - nw, d.me.code.empty() ? S(29) : S(21), nw, S(18)), g_f.bold, RGB(255, 255, 255));
     text(dc, d.me.code, rc(right - nw, S(38), nw, S(14)), g_f.sm, C_DIM); right -= nw + S(6);
-    stock(dc, d.me.main, right - S(22), S(27), 22); hit(rc(right - S(24), S(25), S(26), S(26)), A_MY_MAIN); right -= S(22) + S(12);
+    stock(dc, d.me.main, right - S(22), S(27), 22, d.me.name); hit(rc(right - S(24), S(25), S(26), S(26)), A_MY_MAIN); right -= S(22) + S(12);
     fill(dc, rc(right, S(24), 1, S(28)), C_SEP); right -= S(12);
   }
   if (d.known) {   // 128 online \u00B7 96 in game \u00B7 14 in rooms
@@ -1180,7 +1196,7 @@ void online_list(HDC dc, const Data& d, RECT p) {
     const int eloW = g_elo ? S(30) + S(6) : 0;
     const int badgeX = x1 - eloW - S(24), eyeX = badgeX - S(8) - S(20), nameR = eyeX - S(8);
     const int midY = y + (h - S(24)) / 2;
-    if (q.main >= 0 || !draw_avatar(dc, q.avatar, x0 + S(4), midY, S(24))) stock(dc, q.main, x0 + S(4), midY, 24);
+    if (q.main >= 0 || !draw_avatar(dc, q.avatar, x0 + S(4), midY, S(24))) stock(dc, q.main, x0 + S(4), midY, 24, q.name);
     int nx = x0 + S(38), ny = y + (lines == 3 ? S(4) : S(4));
     if (q.friend_) { text(dc, kFriend, rc(nx, ny, S(16), S(18)), g_f.icon_small, C_FRIEND); nx += S(18); }
     const std::wstring shown = q.you ? q.name + L" (you)" : q.name;
@@ -1248,7 +1264,7 @@ void live_bar(HDC dc, const Data& d, RECT p) {
   text(dc, views, rc(vx, cy - S(9), vw + 1, S(18)), g_f.body, C_DIM);
   text(dc, kEye, rc(vx - S(20), cy - S(9), S(16), S(18)), g_f.icon_small, C_DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
   const int namesR = vx - S(30);
-  auto side = [&](const std::vector<Side>& s) { for (const auto& q : s) { stock(dc, q.main, x, cy - S(10), 20); x += S(25); const int nw = width_of(dc, g_f.bold, q.name); text(dc, q.name, RECT{x, cy - S(10), std::min(namesR, x + nw + 1), cy + S(10)}, g_f.bold, C_TEXT); x += nw + S(8); } };
+  auto side = [&](const std::vector<Side>& s) { for (const auto& q : s) { stock(dc, q.main, x, cy - S(10), 20, q.name); x += S(25); const int nw = width_of(dc, g_f.bold, q.name); text(dc, q.name, RECT{x, cy - S(10), std::min(namesR, x + nw + 1), cy + S(10)}, g_f.bold, C_TEXT); x += nw + S(8); } };
   side(m.a); text(dc, L"vs", rc(x, cy - S(9), S(18), S(18)), g_f.sm, C_DIM); x += S(22); side(m.b);
   button(dc, w, L"Watch", true, A_LIVE_WATCH, 0, kEye);
 }
@@ -1396,7 +1412,7 @@ void rooms_panel(HDC dc, const Data& d, RECT p) {
       const wchar_t* kinds[4] = {L"Ranked", L"Unranked", L"2v2", L"Tournament"};
       const int kw = chip_w(dc, kinds[m.kind], g_f.tiny), kx = vx - S(10) - kw;
       int lx = x0; const int ly = y + S(9);
-      auto side = [&](const std::vector<Side>& s) { for (const auto& q : s) { stock(dc, q.main, lx, ly, 18); lx += S(22); const int nw = width_of(dc, g_f.bold, q.name); text(dc, q.name, RECT{lx, ly, std::min(kx - S(8), lx + nw + 1), ly + S(18)}, g_f.bold, C_TEXT); lx += nw + S(8); } };
+      auto side = [&](const std::vector<Side>& s) { for (const auto& q : s) { stock(dc, q.main, lx, ly, 18, q.name); lx += S(22); const int nw = width_of(dc, g_f.bold, q.name); text(dc, q.name, RECT{lx, ly, std::min(kx - S(8), lx + nw + 1), ly + S(18)}, g_f.bold, C_TEXT); lx += nw + S(8); } };
       side(m.a); text(dc, L"vs", rc(lx, ly, S(16), S(18)), g_f.sm, C_DIM); lx += S(20); side(m.b);
       int dx = x0; const int dy = y + S(33);
       if (m.build) { const int bw = chip_w(dc, kBuildName[m.build], g_f.tiny); chip(dc, rc(dx, dy, bw, S(16)), kBuildName[m.build], RGB(0x3A, 0x26, 0x2A), kBuildColor[m.build], g_f.tiny); dx += bw + S(6); }
@@ -1626,7 +1642,24 @@ bool draw_avatar(HDC dc, const std::string& url, int x, int y, int px) {
   Gdiplus::Graphics g(dc); g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic); g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
   return g.DrawImage(pic.get(), Gdiplus::Rect(x, y, px, px), 0, 0, 64, 64, Gdiplus::UnitPixel) == Gdiplus::Ok;
 }
-void draw_stock(HDC dc, int main, int x, int y, int px) {
+void draw_stock(HDC dc, int main, int x, int y, int px, const std::wstring& name) {
+  if (main < 0 && !name.empty()) {   // the name's letter on its own colour, as stock() draws it (px is pixels here)
+    static const COLORREF kHues[8] = {RGB(0xE0, 0x5A, 0x4E), RGB(0xE8, 0x9B, 0x3A), RGB(0xC9, 0xB0, 0x2E), RGB(0x4F, 0xB5, 0x6A),
+                                      RGB(0x36, 0xA9, 0xB8), RGB(0x4C, 0x7F, 0xE0), RGB(0x8E, 0x63, 0xD9), RGB(0xD0, 0x5C, 0xA8)};
+    unsigned h = 2166136261u;
+    for (wchar_t c : name) h = (h ^ (unsigned)towlower(c)) * 16777619u;
+    HBRUSH b = CreateSolidBrush(kHues[h % 8]); HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, x, y, x + px, y + px); SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(b);
+    wchar_t first = 0;
+    for (wchar_t c : name) if (iswalnum(c)) { first = towupper(c); break; }
+    if (first) {
+      HFONT f = CreateFontW(-std::max(9, px * 11 / 20), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+      HGDIOBJ of = SelectObject(dc, f); SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
+      RECT r{x, y, x + px, y + px}; const wchar_t one[2] = {first, 0};
+      DrawTextW(dc, one, 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX); SelectObject(dc, of); DeleteObject(f);
+    }
+    return;
+  }
   if (main < 0) { HBRUSH b = CreateSolidBrush(RGB(0x2B, 0x36, 0x52)); HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, GetStockObject(NULL_PEN)); Ellipse(dc, x, y, x + px, y + px); SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(b); return; }
   if (HICON i = stock_icon(main, px)) DrawIconEx(dc, x, y, i, px, px, 0, nullptr, DI_NORMAL);
 }
@@ -1882,8 +1915,10 @@ void watch(const std::wstring& code) { if (!code.empty()) open_yougame(L"/g/" + 
 int g_public_want = 0;
 int take_public_want() { return std::exchange(g_public_want, 0); }
 void create_room(bool is_public) {
-  int want = 0;
-  if (is_public) {
+  // One click (owner 11-30: "creating room is clunky"): a public room opens at once as a free-for-all; the host
+  // changes what it plays inside the room. The old Free-for-all / 2v2 / 3v3 menu is kept below, unused.
+  int want = is_public ? 3 : 0;
+  if (false) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 3, L"Free-for-all");
     AppendMenuW(menu, MF_STRING, 1, L"2v2");

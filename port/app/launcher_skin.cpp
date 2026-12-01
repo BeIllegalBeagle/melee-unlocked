@@ -252,9 +252,10 @@ void outline_button(HDC dc, double x, double y, double w, double h, const std::w
   tx(dc, label, cx + (eye ? 19 : 0), y + (h - 17) / 2, g_f13, c);
 }
 // A player's picture: their main's stock icon, else their profile picture, else a plain avatar.
-void avatar(HDC dc, int main, double x, double y, double px, const std::string& pic = std::string()) {
+void avatar(HDC dc, int main, double x, double y, double px, const std::string& pic = std::string(), const std::wstring& name = std::wstring()) {
   if (main >= 0) { launcher::yglobby::draw_stock(dc, main, X(x), X(y), X(px)); return; }
   if (launcher::yglobby::draw_avatar(dc, pic, X(x), X(y), X(px))) return;
+  if (!name.empty()) { launcher::yglobby::draw_stock(dc, -1, X(x), X(y), X(px), name); return; }   // the name's letter (owner 11-30)
   dot(dc, x + px / 2, y + px / 2, px, P.raised);
   icon(dc, I_PERSON, x + px * 0.2, y + px * 0.2, px * 0.6, P.dim);
 }
@@ -315,7 +316,7 @@ void sidebar(HDC dc, const launcher::yglobby::Data& d, int H, double sw = 216) {
     tx(dc, L"your YouGame account", 61, my + 26.5, g_f12, P.dim, 110 + o);
   } else if (d.me_known) {
     hit(R(12, my, 191 + o, 50.5), A_ME);   // the card: your YouGame page; the picture on it: your mains
-    avatar(dc, d.me.main, 22, my + 10.2, 30, d.me.avatar); hit(R(22, my + 10.2, 30, 30), A_MY_MAIN);
+    avatar(dc, d.me.main, 22, my + 10.2, 30, d.me.avatar, d.me.name); hit(R(22, my + 10.2, 30, 30), A_MY_MAIN);
     mt(dc, d.me.name, 61, d.me.code.empty() ? my + (50.5 - 20 * 0.78) / 2 : my + 10.9, 20, RGB(255, 255, 255), 96 + o);
     tx(dc, d.me.code, 61, my + 26.5, g_f12, P.dim, 96 + o);
     launcher::yglobby::draw_tier_badge(dc, launcher::yglobby::my_tier(d), X(163 + o), X(my + 10.2), X(30));
@@ -621,7 +622,7 @@ void spectate_page(HDC dc, const launcher::yglobby::Data& d, double bottom) {
     if (i > 1 + s.skip) hline(dc, 245, y - 1, 718, P.soft_page);
     double x = 261;
     auto side = [&](const std::vector<launcher::yglobby::Side>& s) {
-      for (const auto& q : s) { if (x > 600) return; avatar(dc, q.main, x, y + 15, 24); mt(dc, q.name, x + 30, y + 19.1, 19, RGB(240, 240, 240), std::min(140.0, 630 - x)); x += 30 + mw(dc, q.name, 19) * 96.0 / dpi() + 10; }
+      for (const auto& q : s) { if (x > 600) return; avatar(dc, q.main, x, y + 15, 24, std::string(), q.name); mt(dc, q.name, x + 30, y + 19.1, 19, RGB(240, 240, 240), std::min(140.0, 630 - x)); x += 30 + mw(dc, q.name, 19) * 96.0 / dpi() + 10; }
     };
     side(m.a); x += tx(dc, L"vs", x, y + 18.5, g_f12, P.dim) * 96.0 / dpi() + 10; side(m.b);
     tx(dc, m.what + (m.game.empty() ? L"" : kDot + m.game), 645, y + 18.5, g_f12, P.dim, 170);
@@ -682,7 +683,7 @@ void rail(HDC dc, const launcher::yglobby::Data& d, int W, int H) {
     if (!pl.you) hit(R(x0, y, 247, h), A_PLAYER_MENU, (int)(&pl - &d.players[0]));   // the player: friend menu (the eye, added later, wins)
     if (is_hot(A_PLAYER_MENU, (int)(&pl - &d.players[0]))) fill_box(dc, x0, y + 1, 247, h - 2, 7, P.raised);
     const double ay = y + (h - 33) / 2;
-    avatar(dc, pl.main, x0 + 6, ay, 30, pl.avatar);
+    avatar(dc, pl.main, x0 + 6, ay, 30, pl.avatar, pl.name);
     dot(dc, x0 + 33, ay + 30, 10, P.shell); dot(dc, x0 + 33, ay + 30, 6, pl.in_match ? kAmber : kOk);
     const double ty = y + 6 + (content - block) / 2;
     double nx = x0 + 42;

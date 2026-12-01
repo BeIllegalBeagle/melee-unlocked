@@ -104,7 +104,7 @@ void draw_badge(HDC dc, int rating, int x, int y, int px);
 // Your own tier (0 Bronze to 5 Challenger, -1 none): YouGame's word for it when it sent one, else from the rating.
 int my_tier(const Data& d);
 void draw_tier_badge(HDC dc, int tier, int x, int y, int px);
-void draw_stock(HDC dc, int main, int x, int y, int px);
+void draw_stock(HDC dc, int main, int x, int y, int px, const std::wstring& name = std::wstring());   // no main: the name's letter
 bool draw_avatar(HDC dc, const std::string& url, int x, int y, int px);   // a round profile picture, once it has loaded
 int tier_of_rating(int rating);   // -1 unranked, 0 bronze .. 5 challenger
 bool is_dev(const Player& p);   // Melee Unlocked's developer account (by YouGame's unique username): a DEV tag beside the name
