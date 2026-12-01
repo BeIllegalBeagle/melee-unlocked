@@ -13,6 +13,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <ctime>
 #include <windows.h>
 #include <windowsx.h>
 #include <commdlg.h>
@@ -278,6 +279,54 @@ bool safe_version_folder(const std::string& s) {
   return true;
 }
 std::string active_dir() { return g_active_version.empty() ? g_dir : g_dir + "\\Versions\\" + g_active_version; }
+
+// A Play link while this install's game is already open (1.0.51, a player: "the launcher opened a new instance"):
+// that game's window (never the Settings window, the same program titled "... settings"), else nullptr.
+HWND running_game_window() {
+  struct Find { std::wstring dir; HWND w = nullptr; } f{widen(active_dir()), nullptr};
+  EnumWindows([](HWND w, LPARAM lp) -> BOOL {
+    auto& f = *(Find*)lp;
+    if (!IsWindowVisible(w) || GetWindow(w, GW_OWNER)) return TRUE;
+    wchar_t cls[32] = {}, title[96] = {};
+    GetClassNameW(w, cls, 31); GetWindowTextW(w, title, 95);
+    if (wcscmp(cls, L"MeleePortWindow") != 0) return TRUE;
+    const size_t tl = wcslen(title);
+    if (tl >= 8 && _wcsicmp(title + tl - 8, L"settings") == 0) return TRUE;
+    DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return TRUE;
+    wchar_t path[MAX_PATH] = {}; DWORD n = MAX_PATH;
+    bool here = false;
+    if (QueryFullProcessImageNameW(h, 0, path, &n)) {
+      std::wstring dir(path);
+      const size_t slash = dir.find_last_of(L"\\/");
+      dir = slash == std::wstring::npos ? std::wstring() : dir.substr(0, slash);
+      here = _wcsicmp(dir.c_str(), f.dir.c_str()) == 0;
+    }
+    CloseHandle(h);
+    if (here) { f.w = w; return FALSE; }
+    return TRUE;
+  }, (LPARAM)&f);
+  return f.w;
+}
+// Hands the link to that game (it reads User/open-request.json once a second) and brings its window forward.
+void log_line(const char* fmt, ...);
+bool hand_link_to_running_game(const std::string& mode, int character) {
+  HWND game = running_game_window();
+  if (!game) return false;
+  const std::string dir = active_dir() + "\\User";
+  CreateDirectoryA(dir.c_str(), nullptr);
+  const std::string tmp = dir + "\\open-request.json.tmp", path = dir + "\\open-request.json";
+  FILE* f = std::fopen(tmp.c_str(), "wb");
+  if (!f) return false;
+  std::fprintf(f, "{\"mode\":\"%s\",\"char\":%d,\"at\":%lld}\n", mode.c_str(), character, (long long)std::time(nullptr));
+  std::fclose(f);
+  if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return false;
+  if (IsIconic(game)) ShowWindow(game, SW_RESTORE);
+  SetForegroundWindow(game);   // this launcher was just started by the click, so Windows lets it hand the front over
+  log_line("link: %s handed to the game already open (no second game)", mode.c_str());
+  return true;
+}
 
 // A layout rectangle in pixels.
 RECT LR(int x, int y, int w, int h) { RECT r{S(x), S(y), S(x + w), S(y + h)}; return r; }
@@ -740,7 +789,10 @@ void guess_main_from_replays() {
   // was you (owner 11-29: other players' icons never showed; their launchers waited for 5 games and shared nothing).
   std::string own;
   { const size_t a = g_slippi_line.rfind('('), b = g_slippi_line.rfind(')'); if (!g_slippi_missing && a != std::string::npos && b > a + 1) own = g_slippi_line.substr(a + 1, b - a - 1); }
-  std::thread([folder = replay_folder(), own] {
+  // Or the YouGame account's code (owner 12-01: players with no Slippi account had no icon at all): the port with
+  // either code in the newest replay is you.
+  const std::string yg_own = launcher::yougame::account().code;
+  std::thread([folder = replay_folder(), own, yg_own] {
     namespace fs = std::filesystem; std::error_code ec;
     std::vector<std::pair<fs::file_time_type, fs::path>> files;
     for (fs::recursive_directory_iterator it(fs::path(widen(folder)), fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
@@ -767,12 +819,13 @@ void guess_main_from_replays() {
     }
     launcher::yglobby::set_seen_mains(std::move(seen));
     std::string you; int most = 0;
-    if (!own.empty()) for (const auto& g : games) if (lower(g.first) == lower(own)) { you = g.first; most = g.second; }
+    for (const std::string& code : {own, yg_own})
+      if (you.empty() && !code.empty()) for (const auto& g : games) if (lower(g.first) == lower(code)) { you = g.first; most = g.second; }
     if (you.empty()) {   // no code known (or not in these replays): the player in the most of them, 5 games at least
       for (const auto& g : games) if (g.second > most) { most = g.second; you = g.first; }
       if (most < 5) return;
     }
-    log_line("mains: your last character from replays %d (%s, %d games)", latest.count(you) ? latest[you] : -1, own.empty() || lower(you) != lower(own) ? "most played" : "your code", most);
+    log_line("mains: your last character from replays %d (%s, %d games)", latest.count(you) ? latest[you] : -1, (lower(you) == lower(own) || lower(you) == lower(yg_own)) ? "your code" : "most played", most);
     // The character you played last (owner 11-29: "make it the last character they used").
     const int best = latest.count(you) ? latest[you] : -1;
     if (best >= 0 && !launcher::yglobby::main_picked()) launcher::yglobby::set_my_main(best);
@@ -3999,6 +4052,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
   const std::string link_mode = cmdline ? link_play_mode(cmdline) : std::string();
   ShowWindow(hwnd, g_launcher_test ? SW_SHOWNOACTIVATE : !link_mode.empty() ? SW_SHOWMINNOACTIVE : show);
   std::thread(mod_manager::rescan).detach();
+  if (!link_mode.empty() && !g_launcher_test &&
+      hand_link_to_running_game(link_mode, (link_mode == "ranked" || link_mode == "unranked") ? launcher::yglobby::my_main() : -1)) {
+    DestroyWindow(hwnd);   // this copy was started only for the link: the open game took it
+    return 0;
+  }
   if (!link_mode.empty() && !g_launcher_test) {
     g_open_mode_args = " --open-mode " + link_mode;
     // Ranked and Unranked search at once with your main (owner 12-01: "open the game in that mode and START searching").

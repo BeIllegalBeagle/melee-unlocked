@@ -615,7 +615,10 @@ const char* offline_mode_name() {
 }
 
 void update_discord_presence(bool force = false) {
-  if (!host::discord::enabled() || yougame::session()) return;   // YouGame shows what its players are doing
+  // YouGame sessions too (owner 12-01: "Unranked \xC2\xB7" " vs <name>" as Brawl Online shows it): the mode and the opponent,
+  // with no join secret (YouGame invites come through YouGame).
+  if (!host::discord::enabled()) return;
+  const bool yg = yougame::session();
   // prepare_online_match_state runs this every frame the online menus are up. Rebuilding twice a
   // second is already far more often than Discord accepts an update. Every caller is on the
   // simulation thread (all of them are reached through handle()), so the static needs no guard.
@@ -627,24 +630,27 @@ void update_discord_presence(bool force = false) {
   host::discord::Presence p;
   // The join secret is this player's own Slippi connect code and never anything else. A presence is
   // public, and a connect code carries no network location; an IP address must never end up here.
-  const std::string my_code = g_user && g_user->IsLoggedIn() ? g_user->GetUserInfo().connect_code : std::string();
+  const std::string my_code = !yg && g_user && g_user->IsLoggedIn() ? g_user->GetUserInfo().connect_code : std::string();
   const bool searching = g_matchmaking && g_matchmaking->IsSearching();
   const bool in_match = g_in_online_match && !is_disconnected();
 
   if (in_match) {
-    p.details = mode_name(g_last_search.mode);
+    // Owner 12-01: as Brawl Online shows it, the mode and the opponent on top, the stock count under it.
     std::string opponent;
+    int other = -1;
     if (g_matchmaking)
       for (int i = 0; i < 4 && opponent.empty(); ++i)
-        if (i != (int)g_local_player_index) opponent = g_matchmaking->GetPlayerName((uint8_t)i);
-    p.state = opponent.empty() ? "In a match" : "vs " + opponent;
+        if (i != (int)g_local_player_index) { opponent = g_matchmaking->GetPlayerName((uint8_t)i); other = i; }
+    p.details = std::string(yg ? "YouGame " : "") + mode_name(g_last_search.mode) + (opponent.empty() ? "" : " \xC2\xB7" " vs " + opponent);
+    const int mine = slippi::live_stocks((int)g_local_player_index), theirs = slippi::live_stocks(other);
+    p.state = mine >= 0 && theirs >= 0 ? "Stocks " + std::to_string(mine) + " - " + std::to_string(theirs) : "In a match";
     p.party_size = 2; p.party_max = 2;
     // Keeps the Discord party id stable across the whole session. The party is full, so this only
     // names the party: no join secret is published while a match is running.
     p.join_code = my_code;
   } else if (searching) {
     const bool by_code = g_last_search.mode == Matchmaking::DIRECT || g_last_search.mode == Matchmaking::TEAMS;
-    p.details = mode_name(g_last_search.mode);
+    p.details = std::string(yg ? "YouGame " : "") + mode_name(g_last_search.mode);
     p.state = by_code ? "Waiting for a friend" : "Searching";
     p.party_size = 1; p.party_max = 2;
     if (by_code) p.join_code = my_code;   // a friend can join a code search, not a matchmaking queue

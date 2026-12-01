@@ -3762,6 +3762,18 @@ void settings_context_create(void* window, bool open_at_startup) {
   auto& io = ImGui::GetIO(); io.IniFilename = nullptr;
   // The duplicate-ID tooltip offers a debugger break; without a debugger that click crashed the game.
   io.ConfigDebugHighlightIdConflicts = false; io.ConfigDebugHighlightIdConflictsShowItemPicker = false;
+  // ImGui recovers from a mismatched push/pop by itself; its red "MESSAGE FROM DEAR IMGUI" box (with an "Enable
+  // Asserts" button that turns the next one into a crash) is a developer aid, never for players (1.0.51: a player's
+  // search for "player" in PC settings showed one). The message goes to melee_port.log instead, once each.
+  io.ConfigErrorRecoveryEnableTooltip = false;
+  io.ConfigErrorRecoveryEnableAssert = false;
+  GImGui->ErrorCallback = [](ImGuiContext*, void*, const char* msg) {
+    static std::vector<std::string> told;
+    if (!msg || told.size() >= 32 || std::find(told.begin(), told.end(), msg) != told.end()) return;
+    told.emplace_back(msg);
+    ImGuiWindow* w = GImGui ? GImGui->CurrentWindow : nullptr;
+    host::log("settings: ImGui recovered from \"%s\" in window '%s'", msg, w ? w->Name : "none");
+  };
   g_settings_old_font = io.Fonts->AddFontDefault();
 #ifdef _WIN32
   if (GetFileAttributesW(L"C:\\Windows\\Fonts\\segoeui.ttf") != INVALID_FILE_ATTRIBUTES)
