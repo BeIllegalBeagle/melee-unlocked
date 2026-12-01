@@ -9,6 +9,7 @@
 #include <sysdolphin/baselib/gobj.h>
 #include <sysdolphin/baselib/sislib.h>
 #include <sysdolphin/baselib/jobj.h>
+#include <sysdolphin/baselib/dobj.h>
 int mu_nametag_position(int slot, float* x, float* y);   /* if/ifnametag.c */
 
 /* The name tag's 3D model for a slot: the GX link 9 object at the tag's point (its array is ifnametag.c's own). */
@@ -24,30 +25,24 @@ static HSD_JObj* tag_model(int slot)
     return NULL;
 }
 
-/* The tag's arrow: the lowest joint of its model (the letters sit above it). While the player talks the speaker
- * takes its place, so the arrow is hidden (owner 11-30), and shown again after. */
-static HSD_JObj* tag_arrow(HSD_JObj* root)
+/* The tag's arrow: the model's one mesh (probe 11-30: the model is a root and one joint with a DObj; the tag's
+ * letters are SIS text, not part of it). The game sets and clears that joint's HIDDEN every frame, so the arrow
+ * is hidden through its mesh's own flag, which the game never touches (owner 11-30: hide it while they talk). */
+static HSD_DObj* tag_arrow_mesh(HSD_JObj* root)
 {
-    HSD_JObj* stack[64];
-    HSD_JObj* best = NULL;
-    int n = 0;
     if (root == NULL || root->child == NULL) return NULL;
-    stack[n++] = root->child;
-    while (n > 0) {
-        HSD_JObj* j = stack[--n];
-        if (j != root->child && j->child == NULL && (best == NULL || j->translate.y < best->translate.y)) best = j;
-        if (j->next != NULL && n < 63) stack[n++] = j->next;
-        if (j->child != NULL && n < 63) stack[n++] = j->child;
-    }
-    return best;
+    return root->child->u.dobj;
 }
-static HSD_JObj* hidden_arrow[4];
+static HSD_DObj* hidden_arrow[4];
 static void tag_arrow_show(int slot, int show)
 {
-    HSD_JObj* arrow = show ? hidden_arrow[slot] : tag_arrow(tag_model(slot));
-    if (arrow == NULL) return;
-    if (show) { HSD_JObjClearFlags(arrow, JOBJ_HIDDEN); hidden_arrow[slot] = NULL; }
-    else { HSD_JObjSetFlags(arrow, JOBJ_HIDDEN); hidden_arrow[slot] = arrow; }
+    HSD_DObj* mesh = show ? hidden_arrow[slot] : tag_arrow_mesh(tag_model(slot));
+    HSD_DObj* d;
+    if (mesh == NULL) return;
+    d = mesh->next;   /* the arrow: the mesh's second part (11-30 captures: the first is the P letters, the last their backing) */
+    if (mesh->next == NULL) return;   /* a single part is the whole tag: never hidden */
+    if (show) HSD_DObjClearFlags(d, DOBJ_HIDDEN); else HSD_DObjSetFlags(d, DOBJ_HIDDEN);
+    hidden_arrow[slot] = show ? NULL : mesh;
 }
 
 int mu_nametag_position(int slot, float* x, float* y);        /* if/ifnametag.c: the tag, 640x480 units */
