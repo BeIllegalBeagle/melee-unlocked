@@ -347,6 +347,7 @@ bool source_available();   // below: the Source Port is installed beside the lau
 bool recomp_available();   // below: the Static Recomp is there to start
 
 void load_ini() {
+  std::string saved_launcher_version;
   {
     std::ifstream f(ini_path());
     // A fresh install (no launcher.ini yet) starts on the Source Port when it is installed. An older
@@ -370,6 +371,7 @@ void load_ini() {
       }
       else if (line == "warmcache=1") g_warm_cache_on_play = true;
       else if (line == "autoupdate=1") g_auto_update = true;
+      else if (line.rfind("selectionlauncher=", 0) == 0) saved_launcher_version = line.substr(18);
       else if (line.rfind("notesseen=", 0) == 0) g_notes_seen = line.substr(10);
       else if (line == "dlss5asked=1") g_dlss5_asked = true;
       else if (line == "replayasplayed=1") g_replay_as_played = true;
@@ -395,6 +397,11 @@ void load_ini() {
       }
     }
   }
+  if (!g_active_version.empty() && launcher::reset_saved_version(saved_launcher_version, MELEE_PORT_VERSION, g_auto_update)) {
+    log_line("version: cleared saved selection %s (saved launcher %s, current %s, auto-update %s)",
+             g_active_version.c_str(), saved_launcher_version.c_str(), MELEE_PORT_VERSION, g_auto_update ? "on" : "off");
+    g_active_version.clear();
+  }
   if (!g_active_version.empty() &&
       (!file_exists(active_dir() + "\\Sys\\codehandler.bin") ||
        !file_exists(active_dir() + "\\melee_port.exe")))
@@ -416,6 +423,7 @@ void save_ini() {
   {
     std::ofstream f(ini_path());
     f << "iso=" << g_iso << "\n";
+    f << "selectionlauncher=" << MELEE_PORT_VERSION << "\n";
     if (!g_active_version.empty()) f << "activeversion=" << g_active_version << "\n";
     if (g_warm_cache_on_play) f << "warmcache=1\n";
     if (g_auto_update) f << "autoupdate=1\n";
@@ -2328,8 +2336,9 @@ std::string exe_version(const std::string& path) {
 void test_action(const char* what);   // below
 bool game_exe_version_mismatch(const std::string& exe) {
   if (!g_active_version.empty() || std::string(MELEE_PORT_VERSION) == "dev") return false;
-  const std::string found = exe_version(exe);
-  if (found.empty() || found == MELEE_PORT_VERSION) return false;
+  const std::string read_version = exe_version(exe);
+  const std::string found = read_version.empty() ? "unknown" : read_version;
+  if (found == MELEE_PORT_VERSION) return false;
   const std::string name = exe.substr(exe.find_last_of("\\/") + 1);
   // Repaired, not just reported (owner 11-30, Bud: a 1.0.48 launcher ran an older game, so Settings had no Voice
   // chat): this release is downloaded again and every file put back; settings, saves and replays stay.
