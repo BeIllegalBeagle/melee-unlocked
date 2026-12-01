@@ -2363,23 +2363,24 @@ bool pick_on_disc() {
   return mod_manager::disc_for_play(g_engine == ENGINE_SOURCE ? "source" : "recomp", &g_mod_launch_iso, &g_mod_launch_key,
                                     &g_mod_launch_kind, &g_mod_launch_engine);
 }
+// Every YouGame match goes through this launcher's own sign-in (owner 11-30: "it really needs to stop caring where
+// you launched it from"). YouGame keeps players who started from the YouGame app apart from players who started
+// from a launcher, so a launcher holding only the app's account put the player on the app's side (logs: "matches go
+// through the YouGame app's channel ... the launcher is not signed in"), and a friend on the launcher's side was
+// refused both ways. Before a start, the launcher's own sign-in opens once; it is kept afterwards. True: wait for it.
+bool own_sign_in_first(const char* what) {
+  const launcher::yougame::Account a = launcher::yougame::account();
+  if (!a.signed_in || !a.app || vanilla_active() || test_scripted()) return false;
+  log_line("yougame: %s: only the YouGame app's account here; the launcher's own sign-in opens once so matches go the same way for everyone", what);
+  if (GetTickCount64() - g_yg_closed_at < 1500) return true;
+  if (g_yg_connecting.exchange(true)) { launcher::yougame::web::raise_sign_in(); return true; }
+  centered_box(g_main, launcher::lang::txw(L"Sign in to YouGame here once, so your matches can find every player. "
+                                            L"After that, press Play again.").c_str(), L"YouGame", MB_OK | MB_ICONINFORMATION);
+  yougame_sign_in_thread(false);
+  return true;
+}
 void start_game() {
-  // Every YouGame match goes through this launcher's own sign-in (owner 11-30: "it really needs to stop caring where
-  // you launched it from"). YouGame keeps players who started from the YouGame app apart from players who started
-  // from a launcher, so a launcher holding only the app's account put the player on the app's side, and friends on
-  // the launcher's side were refused both ways. Play opens the launcher's own sign-in once; it is kept afterwards.
-  {
-    const launcher::yougame::Account a = launcher::yougame::account();
-    if (a.signed_in && a.app && !vanilla_active() && !test_scripted()) {
-      log_line("yougame: Play: only the YouGame app's account here; the launcher's own sign-in opens once so matches go the same way for everyone");
-      if (GetTickCount64() - g_yg_closed_at < 1500) return;
-      if (g_yg_connecting.exchange(true)) { launcher::yougame::web::raise_sign_in(); return; }
-      centered_box(g_main, launcher::lang::txw(L"Sign in to YouGame here once, so your matches can find every player. "
-                                                L"After that, Play starts the game.").c_str(), L"YouGame", MB_OK | MB_ICONINFORMATION);
-      yougame_sign_in_thread(false);
-      return;
-    }
-  }
+  if (own_sign_in_first("Play")) return;
   if (test_scripted()) {   // test runs: what Play would start, logged instead of started
     if (pick_on_disc()) {   // the disc mod switched On, as PLAY would start it
       test_action(("start_game mod " + g_mod_launch_kind + " on " + g_mod_launch_engine + ": " + g_mod_launch_iso).c_str());
@@ -3554,6 +3555,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_ROOM_LAUNCH: {
       std::unique_ptr<RoomLaunch> launch(reinterpret_cast<RoomLaunch*>(lp));
       if (!launch) return 0;
+      if (own_sign_in_first("room")) return 0;
       if (const std::string error = room_available(launch->variant); !error.empty()) {
         MessageBoxW(hwnd, widen(error).c_str(), L"YouGame room", MB_OK | MB_ICONINFORMATION);
         return 0;
