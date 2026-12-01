@@ -457,6 +457,22 @@ void play_page(HDC dc, const launcher::yglobby::Data& d, double bottom) {
     tx(dc, L"Standard", sx, 247.5, g_f13, P.text2); icon(dc, I_RULES, sx - 5 - 17, 247.5, 17, P.text2); }
   hline(dc, 245, 285, 718, P.soft_page);
   double y = 286;
+  // Your lobby in the game, on top (owner 12-01: "the same lobby in the launcher with them invited, the same info
+  // both places"): its name and code, who is in, who is invited, what it is doing.
+  if (const auto lobby = launcher::yglobby::game_lobby(); lobby.active) {
+    auto w = [](const std::string& v) { return std::wstring(v.begin(), v.end()); };
+    mt(dc, w(lobby.name), 265, y + 10.8, 19, kOk, 380);
+    std::wstring sub = L"Code " + w(lobby.short_code) + L" (or " + w(lobby.code) + L")";
+    std::wstring who;
+    for (const auto& m : lobby.members) who += (who.empty() ? L"" : L", ") + w(m);
+    if (!who.empty()) sub += std::wstring(kDot) + who;
+    if (!lobby.inviting.empty()) sub += std::wstring(kDot) + L"Inviting " + w(lobby.inviting);
+    tx(dc, sub, 265, y + 29.6, g_f12, P.text2, 560);
+    tx(dc, std::to_wstring(lobby.members.size()) + L" in", 759, y + 18, g_f13, P.text2, 32, DT_RIGHT);
+    tx(dc, w(lobby.status.empty() ? std::string("In the game") : lobby.status).substr(0, 18), 803, y + 18, g_f13, kOk, 150);
+    y += 54;
+    hline(dc, 245, y - 1, 718, P.soft_page);
+  }
   if (!d.known || d.rooms.empty()) {
     RECT r = R(264, y + 30, 680, 60); HGDIOBJ o = SelectObject(dc, g_f13); SetBkMode(dc, TRANSPARENT); SetTextColor(dc, P.dim);
     const std::wstring s = d.known ? L10(L"No public rooms right now. Create one!") : status_line(L"public rooms");
@@ -708,7 +724,8 @@ void rail(HDC dc, const launcher::yglobby::Data& d, int W, int H) {
     }
     const int t = launcher::yglobby::tier_of_rating(pl.rating);
     double sx = x0 + 42; const double sy = ty + 16.26;
-    sx += tx(dc, !pl.party.empty() ? L"In a party" : pl.in_match ? L"In match" : L"Online", sx, sy, g_f12, !pl.party.empty() ? kOk : pl.in_match ? kAmber : P.dim) * 96.0 / dpi();
+    sx += tx(dc, !pl.party.empty() ? L"In a party" : pl.in_match ? L"In match" : !pl.searching.empty() ? L"Searching " + pl.searching : L"Online", sx, sy, g_f12,
+             !pl.party.empty() ? kOk : pl.in_match ? kAmber : !pl.searching.empty() ? kOk : P.dim) * 96.0 / dpi();
     if (!g_elo || t < 0) { sx += tx(dc, kDot, sx, sy, g_f12, P.dim) * 96.0 / dpi(); tx(dc, t >= 0 ? kTierName[t] : L"No rank yet", sx, sy, g_f12, t >= 0 ? kTier[t] : P.dim); }   // no rating: "No rank yet" (owner 11-27: "Unranked" beside "In match" read as the queue), Elo on or off
     if (build) tx(dc, kBuild[pl.build], x0 + 42, sy + 16, g_f12, kBuildCol[pl.build], 135);
     if (!pl.party.empty() && !pl.you) {   // their party: ask to join (it opens their lobby in the game)
@@ -824,11 +841,21 @@ void act(int a, int arg) {
     case A_QUEUE: if (launcher::yglobby::repeat_press()) return; launcher::yglobby::play(arg); toast(L"Starting the game..."); return;
     case A_CREATE: if (launcher::yglobby::repeat_press()) return; launcher::yglobby::create_room(true); return;
     case A_LEAVE_ROOM: launcher::room::leave(); toast(L"You left the room."); InvalidateRect(g_window, nullptr, FALSE); return;
-    case A_JOIN_CODE: { wchar_t b[32] = {}; if (g_code) GetWindowTextW(g_code, b, 31); if (!b[0]) { toast(L"Type a room code first."); return; }
+    case A_JOIN_CODE: { wchar_t b[32] = {}; if (g_code) GetWindowTextW(g_code, b, 31); if (!b[0]) { toast(L"Type a lobby code or a name first."); return; }
       // A lobby code (a player's code, NAME#123): the game opens that player's lobby.
       if (std::wstring typed(b); typed.find(L'#') != std::wstring::npos) {
         if (launcher::yglobby::repeat_press()) return;
         launcher::yglobby::join(typed); toast(fill(L"Opening {}'s lobby...", typed)); return;
+      }
+      {   // A lobby's 3-letter code, its creator's or any member's name, a friend's name (owner 12-01), as the other look
+        std::string t8; for (const wchar_t* w = b; *w; ++w) t8 += *w < 128 ? (char)*w : '?';
+        const std::string host = launcher::yglobby::resolve_name(t8);
+        if (!host.empty()) {
+          if (launcher::yglobby::repeat_press()) return;
+          const std::wstring wh(host.begin(), host.end());
+          launcher::yglobby::join(wh); toast(fill(L"Opening {}'s lobby...", wh)); return;
+        }
+        if (t8.size() <= 5) { toast(fill(L"No lobby or player called {}.", std::wstring(b))); return; }
       }
       const std::wstring code = launcher::yglobby::room_code(b);
       // Only a room that is listed (owner 11-30: a made-up code opened a room of its own, flashed and kept rejoining).
@@ -871,9 +898,11 @@ void act(int a, int arg) {
           ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
           toast(fill(L"Opening {}'s YouGame page: press Message there.", pl.name));
         }
-        if (pick == 3) {
-          launcher::yglobby::create_room(false);
-          launcher::room::invite();
+        if (pick == 3 && !launcher::yglobby::repeat_press()) {
+          // Your lobby in the game with this player invited (owner 12-01), the same lobby the list shows on top.
+          std::wstring say;
+          launcher::yglobby::challenge(user, &say);
+          toast(say);
         }
         if ((pick == 1 || pick == 2) && !user.empty())
           launcher::yglobby::friend_action(user, pick == 2, [](const std::wstring& say) { if (g_window) PostMessageW(g_window, WM_APP + 3, 0, (LPARAM)new std::wstring(say)); });
@@ -1004,7 +1033,7 @@ void show() {
     g_code = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, g_window, nullptr, GetModuleHandleW(nullptr), nullptr);
     g_search = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, g_window, nullptr, GetModuleHandleW(nullptr), nullptr);
     for (HWND e : {g_code, g_search}) SendMessageW(e, WM_SETFONT, (WPARAM)g_f13, FALSE);
-    SendMessageW(g_code, EM_SETCUEBANNER, TRUE, (LPARAM)L10(L"Room code").c_str()); SendMessageW(g_code, EM_LIMITTEXT, 16, 0);
+    SendMessageW(g_code, EM_SETCUEBANNER, TRUE, (LPARAM)L10(L"Code or name").c_str()); SendMessageW(g_code, EM_LIMITTEXT, 16, 0);
     SetWindowSubclass(g_code, [](HWND e, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) -> LRESULT {
       // the launcher's dialog loop keeps Enter for itself unless the box asks for it
       if (m == WM_GETDLGCODE && lp && ((MSG*)lp)->message == WM_KEYDOWN && ((MSG*)lp)->wParam == VK_RETURN) return DLGC_WANTALLKEYS;

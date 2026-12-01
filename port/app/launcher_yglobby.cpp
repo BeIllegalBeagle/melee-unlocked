@@ -6,6 +6,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "../runtime/hle/lobby_code.h"
 #include "launcher_yglobby.h"
 #include "launcher_room.h"
 #include <commctrl.h>
@@ -193,6 +194,12 @@ std::mutex g_mains_mx;
 std::map<std::string, int> g_mains;     // username -> first main
 std::map<std::string, int> g_seen_mains;   // lower-case name or code -> last character in your replays (set_seen_mains)
 std::map<std::string, int> g_playing;      // username -> the character they are playing now (playing:<user>, fresh only)
+std::map<std::string, std::string> g_name_codes;   // folded username -> their YouGame code (code:<user>, resolve_name)
+std::map<std::string, std::string> g_searching;    // username -> "Ranked" etc. while they search (search:<user>, fresh only)
+// Owner 12-01: the join box takes "the username of the host or anyone in the lobby". lobby:<user> = [the lobby's host
+// code, unix seconds], fresh for 3 minutes, written by each player's own launcher from its game's lobby-now.json.
+std::map<std::string, std::string> g_member_lobby;  // folded username -> the host code of the lobby they are in
+std::string lobby_now_host();                       // this PC's game: the host code of its open lobby, "" when none
 std::function<int()> g_playing_probe;      // set_playing_probe
 int g_playing_mine = -1;                   // what this launcher last shared (-1 nothing)
 std::string g_my_username;              // YouGame's username for you ("friend": "you")
@@ -266,6 +273,76 @@ bool visit_mains_world(bool staging, const std::string& version) {
         const int ch = e.value()[0].get<int>(); if (ch >= 0 && ch < 26) seen[lower(e.key().substr(5))] = ch;
       }
       std::string me; { std::lock_guard<std::mutex> lock(g_mains_mx); me = lower(g_my_username); }
+      // Names to codes (owner 12-01: "enter friend code or YG friend name"): code:<user> = their YouGame code, written
+      // by their own launcher, read here so a typed name finds the code (resolve_name).
+      std::map<std::string, std::string> codes;
+      if (st.is_object()) for (auto e = st.begin(); e != st.end(); ++e)
+        if (e.key().rfind("code:", 0) == 0 && e.value().is_string() && !e.value().get<std::string>().empty())
+          codes[lobby_code::fold(e.key().substr(5))] = e.value().get<std::string>();
+      {
+        const std::string my_code = launcher::yougame::account().code;
+        const std::string key = "code:" + me;
+        if (!me.empty() && !my_code.empty() && (!st.is_object() || !st.count(key) || st[key] != json(my_code))) {
+          const std::string out = json{{"t", "set"}, {"d", {{key, my_code}}}, {"id", 3}}.dump();
+          if (WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, (PVOID)out.data(), (DWORD)out.size()) == NO_ERROR)
+            for (int i = 0; i < 20 && receive(msg); ++i) { const json m = json::parse(msg, nullptr, false); if (m.is_object() && m.value("t", std::string()) == "ack") break; }
+          trace("names: shared this player's code");
+        }
+        if (!me.empty() && !my_code.empty()) codes[lobby_code::fold(me)] = my_code;
+      }
+      { std::lock_guard<std::mutex> lock(g_mains_mx); g_name_codes = std::move(codes); }
+      // Searching now (owner 12-01): search:<user> = [what, unix seconds], fresh for 2 minutes; this player's own from
+      // the bridge's tickets (searching_now), written when it changes.
+      {
+        const long long unix_s = (long long)std::time(nullptr);
+        std::map<std::string, std::string> found;
+        if (st.is_object()) for (auto e = st.begin(); e != st.end(); ++e) {
+          if (e.key().rfind("search:", 0) != 0 || !e.value().is_array() || e.value().size() < 2) continue;
+          if (!e.value()[0].is_string() || !e.value()[1].is_number_integer()) continue;
+          const long long at = e.value()[1].get<long long>();
+          if (unix_s - at < 120 && at - unix_s < 60) found[lower(e.key().substr(7))] = e.value()[0].get<std::string>();
+        }
+        if (!me.empty()) {
+          const std::string now = launcher::yougame::searching_now(), key = "search:" + me;
+          const json want = now.empty() ? json::array() : json::array({now, unix_s});
+          const json have = st.is_object() && st.count(key) ? st[key] : json();
+          const bool stale = have.is_array() && have.size() >= 2 && have[1].is_number_integer() && unix_s - have[1].get<long long>() > 60;
+          const bool same = have.is_array() && have.size() >= 1 && want.size() >= 1 && have[0] == want[0];
+          if ((now.empty() ? have.is_array() && !have.empty() : !same || stale)) {
+            const std::string out = json{{"t", "set"}, {"d", {{key, want}}}, {"id", 4}}.dump();
+            if (WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, (PVOID)out.data(), (DWORD)out.size()) == NO_ERROR)
+              for (int i = 0; i < 20 && receive(msg); ++i) { const json m = json::parse(msg, nullptr, false); if (m.is_object() && m.value("t", std::string()) == "ack") break; }
+          }
+          if (now.empty()) found.erase(me); else found[me] = now;
+        }
+        std::lock_guard<std::mutex> lock(g_mains_mx); g_searching = std::move(found);
+      }
+      // In a lobby now: lobby:<user> = [host code, unix seconds] (resolve_name: any member's name finds the lobby).
+      {
+        const long long unix_s = (long long)std::time(nullptr);
+        std::map<std::string, std::string> in;
+        if (st.is_object()) for (auto e = st.begin(); e != st.end(); ++e) {
+          if (e.key().rfind("lobby:", 0) != 0 || !e.value().is_array() || e.value().size() < 2) continue;
+          if (!e.value()[0].is_string() || !e.value()[1].is_number_integer()) continue;
+          const long long at = e.value()[1].get<long long>();
+          const std::string host = e.value()[0].get<std::string>();
+          if (!host.empty() && unix_s - at < 180 && at - unix_s < 60) in[lobby_code::fold(e.key().substr(6))] = host;
+        }
+        if (!me.empty()) {
+          const std::string host = lobby_now_host(), key = "lobby:" + me;
+          const json want = host.empty() ? json::array() : json::array({host, unix_s});
+          const json have = st.is_object() && st.count(key) ? st[key] : json();
+          const bool stale = have.is_array() && have.size() >= 2 && have[1].is_number_integer() && unix_s - have[1].get<long long>() > 60;
+          const bool same = have.is_array() && !have.empty() && !want.empty() && have[0] == want[0];
+          if (host.empty() ? have.is_array() && !have.empty() : !same || stale) {
+            const std::string out = json{{"t", "set"}, {"d", {{key, want}}}, {"id", 6}}.dump();
+            if (WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, (PVOID)out.data(), (DWORD)out.size()) == NO_ERROR)
+              for (int i = 0; i < 20 && receive(msg); ++i) { const json m = json::parse(msg, nullptr, false); if (m.is_object() && m.value("t", std::string()) == "ack") break; }
+          }
+          if (host.empty()) in.erase(lobby_code::fold(me)); else in[lobby_code::fold(me)] = host;
+        }
+        std::lock_guard<std::mutex> lock(g_mains_mx); g_member_lobby = std::move(in);
+      }
       // Signed in through the app, the list's own row may carry no username: the account's code is the same key,
       // so your last character still reaches everyone's list (it was never written then).
       if (me.empty()) me = lower(launcher::yougame::account().code);
@@ -321,6 +398,18 @@ bool visit_mains_world(bool staging, const std::string& version) {
 // (User/lobby-board.txt) the first time it goes online; until then the launcher has no board to read.
 std::mutex g_board_mx;
 std::wstring g_board_file;
+std::string lobby_now_host() {
+  std::wstring file; { std::lock_guard<std::mutex> lk(g_board_mx); file = g_board_file; }
+  const size_t slash = file.find_last_of(L"\\/");
+  if (slash == std::wstring::npos) return {};
+  const std::filesystem::path path(file.substr(0, slash + 1) + L"lobby-now.json");
+  std::error_code ec;
+  const auto age = std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(path, ec);
+  if (ec || age > std::chrono::seconds(10)) return {};   // the game rewrites it every 3 s while a lobby is open
+  std::ifstream f(path);
+  const json j = f ? json::parse(f, nullptr, false) : json();
+  return j.is_object() && j.value("active", false) ? j.value("code", std::string()) : std::string();
+}
 std::string g_join_lobby;          // the board lobby Join was pressed on (the host's code)
 std::vector<Room> g_board;          // the last read
 ULONGLONG g_board_next = 0;
@@ -692,6 +781,8 @@ std::string token() {
 }
 void expire() { std::lock_guard<std::mutex> lock(g_mx); g_access_until = 0; }   // a call answered 401: refresh next time
 }  // namespace device
+// The code sign-in's token for launcher_yougame (its token session, owner 11-30): force renews it.
+std::string code_access_token_impl(bool force) { if (force) device::expire(); return device::token(); }
 
 // ---------------------------------------------------------------------------------------------- pictures
 std::mutex g_pic_mx;
@@ -919,6 +1010,10 @@ Data data_raw() {
   std::lock_guard<std::mutex> lock(g_mains_mx);
   auto low = [](const std::wstring& w) { std::string u; for (wchar_t c : w) u += (char)std::tolower((int)(c < 128 ? c : '?')); return u; };
   for (auto& p : d.players) {
+    if (!p.in_match) {   // searching now (search:<user>): "Searching Ranked" on their row
+      auto s = g_searching.find(low(p.code));
+      if (s != g_searching.end()) p.searching = std::wstring(s->second.begin(), s->second.end());
+    }
     if (p.in_match) {   // in a match: the character they are playing now, when their launcher shares it
       auto now_it = g_playing.find(low(p.code));
       if (now_it != g_playing.end()) { p.main = now_it->second; continue; }
@@ -1208,7 +1303,7 @@ void online_list(HDC dc, const Data& d, RECT p) {
       draw_tag(dc, rc(px, ny + S(2), tagW, S(14)), *tag, g_f.tiny, C_BG_BOT);
     }
     const int t = tier_of(q.rating);
-    runs(dc, {{!q.party.empty() ? L"In a party" : q.in_match ? L"In match" : L"Online", g_f.sm, !q.party.empty() ? C_OK : q.in_match ? C_AMBER : C_OK}, {L" \u00B7 ", g_f.sm, C_DIM},
+    runs(dc, {{!q.party.empty() ? L"In a party" : q.in_match ? L"In match" : !q.searching.empty() ? L"Searching " + q.searching : L"Online", g_f.sm, !q.party.empty() ? C_OK : q.in_match ? C_AMBER : C_OK}, {L" \u00B7 ", g_f.sm, C_DIM},
               {t >= 0 ? kTierName[t] : L"No rank yet", g_f.sm, t >= 0 ? kTierColor[t] : RGB(0xAE, 0xB8, 0xC8)}}, x0 + S(38), ny + S(18), S(16), nameR);
     if (q.build) text(dc, kBuildName[q.build], RECT{x0 + S(38), ny + S(34), nameR, ny + S(50)}, g_f.sm, kBuildColor[q.build]);
     if (q.in_match && !q.you) {
@@ -1344,6 +1439,17 @@ void rooms_panel(HDC dc, const Data& d, RECT p) {
     RECT pub = rc(x1 - segW, y, (segW - S(6)) / 2, S(30)), pri = rc(pub.right + S(6), y, (segW - S(6)) / 2, S(30));
     button(dc, pub, L"Public", g_public, A_PUBLIC); button(dc, pri, L"Private", !g_public, A_PRIVATE, 0, kLock);
     y += S(38);
+    // Your lobby in the game, on top (owner 12-01: the same lobby, the same info, in the launcher and the game).
+    if (const GameLobby lobby = game_lobby(); lobby.active) {
+      std::wstring who;
+      for (const auto& m : lobby.members) who += (who.empty() ? L"" : L", ") + wide(m);
+      text(dc, wide(lobby.name) + L" \u00B7 Code " + wide(lobby.short_code), rc(x0, y, x1 - x0, S(20)), g_f.bold, C_OK);
+      text(dc, who + (lobby.inviting.empty() ? L"" : L" \u00B7 Inviting " + wide(lobby.inviting)) +
+                   (lobby.status.empty() ? L"" : L" \u00B7 " + wide(lobby.status)),
+           rc(x0, y + S(20), x1 - x0, S(18)), g_f.sm, C_DIM);
+      y += S(44);
+      fill(dc, rc(x0, y - S(4), x1 - x0, 1), C_SEP);
+    }
     button(dc, rc(x0, y, S(108), S(30)), L"Create room", true, A_CREATE);
     y += S(40);
     if (!d.known) {
@@ -1365,6 +1471,11 @@ void rooms_panel(HDC dc, const Data& d, RECT p) {
       int ix = x0; for (int c : r.members) { stock(dc, c, ix, cy - S(7), 14); ix += S(14); }
       text(dc, r.name, RECT{nx, cy - S(17), mx - S(8), cy}, g_f.bold, C_TEXT);
       std::vector<Run> sub = {{r.host, g_f.sm, C_DIM}};
+      {   // its short code, the same as the game's Lobbies page shows (owner 12-01: "visible lobby code")
+        std::string narrow; for (wchar_t w : r.code) narrow += w < 128 ? (char)w : '?';
+        const std::string s3 = lobby_code::short_code(narrow);
+        if (!s3.empty()) { sub.push_back({L" \u00B7 Code ", g_f.sm, C_DIM}); sub.push_back({std::wstring(s3.begin(), s3.end()), g_f.sm, C_TEXT}); }
+      }
       if (r.build) { sub.push_back({L" \u00B7 ", g_f.sm, C_DIM}); sub.push_back({kBuildName[r.build], g_f.sm, kBuildColor[r.build]}); }
       runs(dc, sub, nx, cy + S(1), S(16), mx - S(8));
       const wchar_t* mode = r.mode == 0 ? L"1v1" : r.mode == 1 ? L"Teams" : L"FFA";
@@ -1513,7 +1624,20 @@ void act(int a, int arg) {
         toast(L"Starting the game..."); return;
       }
       if (a == A_CODE_JOIN && g_code) { wchar_t b[32] = {}; GetWindowTextW(g_code, b, 31); code = b; }
-      if (code.empty()) { toast(L"Type a room code first."); return; }
+      if (code.empty()) { toast(L"Type a lobby code, a player code or a name first."); return; }
+      if (a == A_CODE_JOIN) {
+        // A lobby's 3-letter code, its creator's name, a friend's name or their player code (owner 12-01): that
+        // player's lobby, as Join on the board does.
+        std::string typed; for (wchar_t w : code) typed += w < 128 ? (char)w : '?';
+        const std::string host = resolve_name(typed);
+        if (!host.empty()) {
+          if (repeat_press()) return;
+          { std::lock_guard<std::mutex> lk(g_board_mx); g_join_lobby = host; }
+          if (g_cb.play) g_cb.play(5);
+          toast(L"Starting the game..."); return;
+        }
+        if (typed.size() <= 5) { toast(L"No lobby or player called " + code + L"."); return; }
+      }
       code = room_code(code);
       if (code.empty()) { toast(L"A room code is 6 to 12 letters or numbers."); return; }
       if (repeat_press()) return;
@@ -1588,6 +1712,33 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
+// What a player typed where a code goes (owner 12-01): a player code as it is; else a lobby's short code or its
+// creator's name on the board; else a name or a short code from the names the launchers share (code:<user>).
+// "" when nothing matches. Called from the bridge's thread (muResolve).
+std::string resolve_name(const std::string& typed, bool* lobby) {
+  if (lobby) *lobby = false;
+  if (typed.find('#') != std::string::npos) return typed;
+  const std::string f = lobby_code::fold(typed);
+  if (f.empty()) return {};
+  auto narrow = [](const std::wstring& w) { std::string o; for (wchar_t c : w) o += c < 128 ? (char)c : '?'; return o; };
+  {
+    std::lock_guard<std::mutex> lock(g_board_mx);
+    for (const Room& r : g_board) {
+      const std::string code = narrow(r.code);
+      if (code.empty()) continue;
+      if ((f.size() == 3 && lobby_code::short_code(code) == f) || lobby_code::fold(narrow(r.host)) == f) { if (lobby) *lobby = true; return code; }
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_mains_mx);
+  // Anyone in a lobby (owner 12-01): their name goes to that lobby, not to them.
+  if (auto it = g_member_lobby.find(f); it != g_member_lobby.end()) { if (lobby) *lobby = true; return it->second; }
+  if (auto it = g_name_codes.find(f); it != g_name_codes.end()) return it->second;
+  if (f.size() == 3)
+    for (const auto& [name, code] : g_name_codes) if (lobby_code::short_code(code) == f) return code;
+  return {};
+}
+std::string code_access_token(bool force) { return code_access_token_impl(force); }
+
 void init(HWND owner, const Callbacks& callbacks) {
   g_owner = owner; g_cb = callbacks;
   if (!g_worker.joinable()) { g_worker = std::thread(work, callbacks.version); g_worker.detach(); }
@@ -1610,7 +1761,7 @@ void open() {
                                g_owner, nullptr, GetModuleHandleW(nullptr), nullptr);
     g_code = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, g_window, nullptr, GetModuleHandleW(nullptr), nullptr);
     fonts(); SendMessageW(g_code, WM_SETFONT, (WPARAM)g_f.body, FALSE);
-    SendMessageW(g_code, EM_SETCUEBANNER, TRUE, (LPARAM)L"Room code");
+    SendMessageW(g_code, EM_SETCUEBANNER, TRUE, (LPARAM)L"Code or name");
     SendMessageW(g_code, EM_LIMITTEXT, 16, 0);
     SetWindowSubclass(g_code, [](HWND e, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) -> LRESULT {
       // the launcher's dialog loop keeps Enter for itself unless the box asks for it
@@ -1943,6 +2094,41 @@ bool preview() { return g_preview; }
 void set_elo(bool on) { g_elo = on; if (g_window) InvalidateRect(g_window, nullptr, FALSE); }
 void set_seen_mains(std::map<std::string, int> seen) { std::lock_guard<std::mutex> lock(g_mains_mx); g_seen_mains = std::move(seen); }
 void set_playing_probe(std::function<int()> probe) { g_playing_probe = std::move(probe); }
+std::string g_challenge;   // play(7): the challenged player's code
+bool challenge(const std::string& username, std::wstring* say) {
+  const std::string code = resolve_name(username);
+  { std::lock_guard<std::mutex> lk(g_board_mx); g_challenge = code.find('#') != std::string::npos ? code : std::string(); }
+  if (g_cb.play) g_cb.play(7);
+  if (say) *say = code.find('#') != std::string::npos ? L"Starting the game: your lobby opens and they get an invite."
+                                                      : L"Starting the game with your lobby. Their code is not known here: they type your lobby code.";
+  return code.find('#') != std::string::npos;
+}
+std::string take_challenge() { std::lock_guard<std::mutex> lk(g_board_mx); return std::exchange(g_challenge, std::string()); }
+GameLobby game_lobby() {
+  static GameLobby cached;
+  static ULONGLONG at = 0;
+  if (GetTickCount64() - at < 1000) return cached;
+  at = GetTickCount64();
+  std::wstring file; { std::lock_guard<std::mutex> lk(g_board_mx); file = g_board_file; }
+  GameLobby out;
+  const size_t slash = file.find_last_of(L"\\/");
+  if (slash != std::wstring::npos) {
+    const std::filesystem::path path(file.substr(0, slash + 1) + L"lobby-now.json");
+    std::error_code ec;
+    const auto age = std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(path, ec);
+    std::ifstream f(path);
+    // Older than 10 s: the game that wrote it is gone (it rewrites the file every 3 s while a lobby is open).
+    const json j = f && !ec && age < std::chrono::seconds(10) ? json::parse(f, nullptr, false) : json();
+    if (j.is_object() && j.value("active", false)) {
+      out.active = true; out.hosting = j.value("hosting", false);
+      out.name = j.value("name", std::string()); out.code = j.value("code", std::string()); out.short_code = j.value("short", std::string());
+      out.inviting = j.value("inviting", std::string()); out.status = j.value("status", std::string());
+      if (j.count("members") && j["members"].is_array()) for (const auto& m : j["members"]) if (m.is_string()) out.members.push_back(m.get<std::string>());
+    }
+  }
+  cached = out;
+  return cached;
+}
 std::string take_join_lobby() { std::lock_guard<std::mutex> lk(g_board_mx); return std::exchange(g_join_lobby, std::string()); }
 void set_sign_in(std::function<void()> f) { g_cb.sign_in = std::move(f); }
 void set_board_file(const std::wstring& path) { std::lock_guard<std::mutex> lk(g_board_mx); g_board_file = path; }

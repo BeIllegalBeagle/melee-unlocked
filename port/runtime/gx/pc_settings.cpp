@@ -2184,9 +2184,9 @@ static void draw_lcancel_overlays() {
       std::string lower = mode;
       for (char& c : lower) c = (char)std::tolower((unsigned char)c);
       const OverlayBounds bounds = overlay_bounds();
-      // Left of center: the top-center band holds Ranked setup's game boxes, the top-left corner the
-      // FPS counter and the top-right the YouGame menu hint.
-      ImGui::SetNextWindowPos(ImVec2(bounds.left + (bounds.right - bounds.left) * 0.28f, bounds.top + 10), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+      // Centred (owner 12-01), under the top-centre band (the search bar, Ranked setup's game boxes).
+      ImGui::SetNextWindowPos(ImVec2((bounds.left + bounds.right) * 0.5f, bounds.top + (bounds.bottom - bounds.top) * 0.085f),
+                              ImGuiCond_Always, ImVec2(0.5f, 0.0f));
       ImGui::SetNextWindowBgAlpha(0.75f);
       ImGui::Begin("LCancelModeNotice", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                                                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
@@ -2673,6 +2673,7 @@ void load_pc_settings(RenderOptions& options, int& volume) {
       else if (key == "swpro_gc_picture") g_swpro_gc_picture = value == "1";
       else if (key == "rumble") host::g_rumble_enabled.store(value != "0", std::memory_order_relaxed);
       else if (key == "backgroundinput") host::g_background_input = value != "0";
+      else if (key == "match_to_front") host::g_match_to_front = value != "0";
       else if (key == "gamelanguage") host::g_game_language.store(value == "1" ? 1 : value == "2" ? 2 : 0);
       else if (key == "cpu_20xx") options.cpu_20xx = value == "1";
       else if (key == "freeze_fd") options.freeze_fd = value == "1";
@@ -5506,6 +5507,7 @@ static bool write_settings_file_impl(const SettingsState& state, const RenderOpt
        << family_options_text()
        << "\nrumble " << (host::g_rumble_enabled.load(std::memory_order_relaxed) ? 1 : 0)
        << "\nbackgroundinput " << (host::g_background_input ? 1 : 0)
+       << "\nmatch_to_front " << (host::g_match_to_front ? 1 : 0)
        << "\ngamelanguage " << host::g_game_language.load()
        << "\ncpu_20xx " << (options.cpu_20xx ? 1 : 0)
        << "\nfreeze_fd " << (options.freeze_fd ? 1 : 0)
@@ -10248,8 +10250,14 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
         if (ImGui::IsItemHovered())
           ImGui::SetTooltip("Choose an installed skin for the stage being played, starting next match.\n"
                             "Online uses only skins with matching gameplay data. Your fixed choices are saved.");
-        // One row per mod disc that brought stage skins: in the random pick, or left out of it.
-        for (const auto& pack : host::cosmetics::stage_packs()) {
+        // One row per mod disc that brought stage skins: in the random pick, or left out of it. Only while the random
+        // pick is on (owner 12-01: with it off they still showed, all ticked, each twice), under it, and read once a
+        // second rather than every frame (the menu lagged: every asset walked under the cosmetics lock each frame).
+        static std::vector<host::cosmetics::StagePackInfo> packs_cache;
+        static double packs_at = -10.0;
+        if (ImGui::GetTime() - packs_at > 1.0) { packs_cache = host::cosmetics::stage_packs(); packs_at = ImGui::GetTime(); }
+        if (random_stage_skins && !packs_cache.empty()) ImGui::Indent();
+        for (const auto& pack : random_stage_skins ? packs_cache : std::vector<host::cosmetics::StagePackInfo>{}) {
           ImGui::PushID(pack.key.c_str());
           bool in_pick = pack.random;
           const std::string label = pack.name + ": " + std::to_string(pack.skins) +
@@ -10261,9 +10269,11 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
             std::string error;
             mod_message = host::cosmetics::set_stage_pack_random(pack.key, in_pick, &error) ?
                 host::cosmetics::last_message() : error;
+            packs_at = -10.0;   // shown as it is now on the next frame
           }
           ImGui::PopID();
         }
+        if (random_stage_skins && !packs_cache.empty()) ImGui::Unindent();
         ImGui::TextWrapped("Imports use one shared native profile. Stage DATs that fail the exact-ISO "
                            "visual check use the clean disc resource online. Changes take effect after restart.");
         ImGui::TextWrapped(options.native_source ?
@@ -10868,6 +10878,9 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
     // ---- Input ----
     settings_section("Input");
     if (settings_toggle("Background input", &host::g_background_input)) changed = true;
+    if (settings_toggle("Bring the game to the front when a match is found", &host::g_match_to_front)) changed = true;
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Off: only the taskbar button flashes when a match is found while another window is in front.");
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip("On: controllers keep playing while another window is in front\n"
                         "(a stream, Discord, a second monitor).\n"

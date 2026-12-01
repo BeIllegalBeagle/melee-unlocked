@@ -2125,6 +2125,19 @@ void tick() {
   if (!yougame::active() && yougame::launcher() && !slippi::playback::enabled()) {
     if (major == 1) ++g_friend_menu_ticks;
     else g_friend_menu_ticks = 0;
+    // A Play button's Ranked or Unranked (--open-mode with --open-char): once its select has been up a moment, the
+    // search starts with that character, locked in, as START there would (owner 12-01: "START searching").
+    static int open_search_mode = -1, open_search_ticks = 0;
+    if (open_search_mode >= 0) {
+      if (major != kOnlineMajor) open_search_ticks = 0;
+      else if (++open_search_ticks == 90) {
+        std::string error;
+        const bool ok = slippi::online::native_start_match(open_search_mode, {}, (uint8_t)host::options.open_char, 0, &error);
+        host::log("open mode: %s search with character %d %s%s", open_search_mode == 0 ? "Ranked" : "Unranked",
+                  host::options.open_char, ok ? "started" : "not started: ", ok ? "" : error.c_str());
+        open_search_mode = -1;
+      }
+    }
     // Tests only (MELEE_TEST_FRIENDS_LOBBY): the 4-door Friends lobby through the launcher's bridge, as the
     // Friends row opens it with the app's channel up, so a hidden run plays the lobby on YouGame.
     // "file:<path>": a guest, joining the room whose code the harness writes there (as an accepted invite
@@ -2154,6 +2167,7 @@ void tick() {
       g_lifecycle = Lifecycle{};
       clear_search_metadata();
       set_online_mode(mode == "ranked" ? 0 : mode == "unranked" ? 1 : 2);
+      if ((mode == "ranked" || mode == "unranked") && host::options.open_char >= 0) { open_search_mode = mode == "ranked" ? 0 : 1; open_search_ticks = 0; }
       g_practice = {};
       g_practice.valid = true;
       g_practice.players[0].active = true;
