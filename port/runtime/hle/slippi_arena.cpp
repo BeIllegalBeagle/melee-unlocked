@@ -1227,7 +1227,9 @@ void watch_feed(const uint8_t* data, size_t size) {
     std::snprintf(name, sizeof name, "live-%08X.slp", tag);
     const std::string path = (std::filesystem::u8path(online::config().user_dir) / "arena" / name).u8string();
     g_viewer = (HANDLE)g_launch_viewer(path);
+#ifdef _WIN32
     host::g_viewer_pid.store(g_viewer ? GetProcessId(g_viewer) : 0);   // its window in front: this game's pads neutral (#143)
+#endif
     event(g_viewer ? "viewer opened on %s" : "viewer did not open on %s", name);
   }
   if (g_receiver.ended()) {

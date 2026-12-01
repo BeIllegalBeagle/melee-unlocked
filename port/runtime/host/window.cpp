@@ -1026,8 +1026,6 @@ void window_match_alert() {
   const bool ok = SetForegroundWindow(g_hwnd) != 0;
   host::log("window: a match was found: brought to the front %s", ok ? "ok" : "refused by Windows (the taskbar button flashes)");
 }
-#else
-void window_match_alert() {}   // Linux: not yet (no taskbar flash in the SDL window)
 #endif
 void window_set_fullscreen(bool enabled) {
   static WINDOWPLACEMENT saved{sizeof(WINDOWPLACEMENT)};
