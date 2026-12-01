@@ -696,7 +696,7 @@ void expire() { std::lock_guard<std::mutex> lock(g_mx); g_access_until = 0; }   
 // ---------------------------------------------------------------------------------------------- pictures
 std::mutex g_pic_mx;
 std::map<std::string, std::shared_ptr<Gdiplus::Bitmap>> g_pics;   // url -> a round 64 px picture
-std::set<std::string> g_pic_tried;
+std::map<std::string, ULONGLONG> g_pic_retry;   // failed URLs retry after a short backoff
 std::filesystem::path pic_dir() {
   wchar_t* base = nullptr; std::filesystem::path p;
   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) p = std::filesystem::path(base) / L"Melee Unlocked" / L"avatars";
@@ -704,8 +704,11 @@ std::filesystem::path pic_dir() {
 }
 std::shared_ptr<Gdiplus::Bitmap> round_picture(const std::string& bytes) {
   if (bytes.empty()) return nullptr;
-  IStream* st = SHCreateMemStream((const BYTE*)bytes.data(), (UINT)bytes.size()); if (!st) return nullptr;
-  std::unique_ptr<Gdiplus::Bitmap> src(Gdiplus::Bitmap::FromStream(st)); st->Release();
+  IStream* raw = SHCreateMemStream((const BYTE*)bytes.data(), (UINT)bytes.size()); if (!raw) return nullptr;
+  // GDI+ may read lazily: keep the stream alive until the source bitmap is destroyed.
+  const auto release_stream = [](IStream* stream) { stream->Release(); };
+  std::unique_ptr<IStream, decltype(release_stream)> stream(raw, release_stream);
+  std::unique_ptr<Gdiplus::Bitmap> src(Gdiplus::Bitmap::FromStream(stream.get()));
   if (!src || src->GetLastStatus() != Gdiplus::Ok || !src->GetWidth()) return nullptr;
   auto out = std::make_shared<Gdiplus::Bitmap>(64, 64, PixelFormat32bppPARGB);
   Gdiplus::Graphics g(out.get()); g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias); g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
@@ -715,26 +718,47 @@ std::shared_ptr<Gdiplus::Bitmap> round_picture(const std::string& bytes) {
   tb.ScaleTransform(k, k); g.FillPath(&tb, &circle);
   return out;
 }
-// Loads up to `budget` pictures not tried yet: from the disk copy when under 7 days old, else from the web.
+// Successful pictures stay in memory. Transient download/decode failures retry after 30 seconds.
 bool fetch_pictures(const std::vector<Player>& players, int budget) {
   bool any = false; const auto dir = pic_dir(); std::error_code ec;
+  const ULONGLONG now = GetTickCount64();
   for (const auto& p : players) {
     if (budget <= 0) break;
-    if (p.avatar.empty()) continue;
-    { std::lock_guard<std::mutex> lock(g_pic_mx); if (!g_pic_tried.insert(p.avatar).second) continue; }
+    if (p.avatar.rfind("https://", 0) != 0) continue;
+    {
+      std::lock_guard<std::mutex> lock(g_pic_mx);
+      if (g_pics.count(p.avatar)) continue;
+      const auto retry = g_pic_retry.find(p.avatar);
+      if (retry != g_pic_retry.end() && now < retry->second) continue;
+    }
+    --budget;
     const auto file = dir.empty() ? std::filesystem::path() : dir / (std::to_wstring(std::hash<std::string>{}(p.avatar)) + L".img");
     std::string bytes;
+    std::shared_ptr<Gdiplus::Bitmap> pic;
     if (!file.empty() && std::filesystem::exists(file, ec) &&
         std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(file, ec) < std::chrono::hours(24 * 7)) {
       std::ifstream in(file, std::ios::binary); bytes.assign(std::istreambuf_iterator<char>(in), {});
-    } else {
-      --budget;
+      pic = round_picture(bytes);
+    }
+    if (!pic) {
+      // A corrupt cache must not suppress a fresh download for seven days.
+      if (!file.empty()) std::filesystem::remove(file, ec);
       const std::string rest = p.avatar.substr(8); const size_t slash = rest.find('/');
       const std::wstring host = wide(rest.substr(0, slash)), path = slash == std::string::npos ? L"/" : wide(rest.substr(slash));
-      if (https_get(host, path, &bytes) != 200 || bytes.size() > 1024 * 1024) bytes.clear();
-      if (!bytes.empty() && !file.empty()) { std::filesystem::create_directories(dir, ec); std::ofstream(file, std::ios::binary).write(bytes.data(), (std::streamsize)bytes.size()); }
+      bytes.clear();
+      const int status = https_get(host, path, &bytes);
+      if (status == 200 && bytes.size() <= 1024 * 1024) pic = round_picture(bytes);
+      if (pic && !file.empty()) {
+        std::filesystem::create_directories(dir, ec);
+        std::ofstream(file, std::ios::binary).write(bytes.data(), (std::streamsize)bytes.size());
+      }
+      if (!pic) trace("avatar: download/decode failed (HTTP %d, %zu bytes); retry in 30 seconds", status, bytes.size());
     }
-    if (auto pic = round_picture(bytes)) { std::lock_guard<std::mutex> lock(g_pic_mx); g_pics[p.avatar] = pic; any = true; }
+    {
+      std::lock_guard<std::mutex> lock(g_pic_mx);
+      if (pic) { g_pics[p.avatar] = pic; g_pic_retry.erase(p.avatar); any = true; }
+      else g_pic_retry[p.avatar] = now + 30000;
+    }
   }
   return any;
 }
