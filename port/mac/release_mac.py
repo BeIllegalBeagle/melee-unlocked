@@ -64,7 +64,7 @@ def preconditions(upload):
 
 
 def smoke(app, iso):
-    """CLAUDE.md's smoke test, on a throwaway home so no real profile or Slippi login is touched."""
+    """The smoke test (port/mac/README.md), on a throwaway home so no real profile or Slippi login is touched."""
     with tempfile.TemporaryDirectory(prefix='mu-release-smoke-') as tmp:
         tmp = Path(tmp)
         env = dict(os.environ, SDL_AUDIODRIVER='dummy', HOME=str(tmp / 'home'))
