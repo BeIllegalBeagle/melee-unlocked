@@ -2713,14 +2713,19 @@ struct UiSnapshot {
           // game's own Start + D-pad + Z shortcuts).
           // The longest combo held wins (a combo that contains another binding's button beats that binding).
           static const unsigned kVk[MU_PAD_ACTIONS] = {VK_MEDIA_PREV_TRACK, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_VOLUME_UP, VK_VOLUME_DOWN};
+          // Held for 20 frames, not just pressed (owner 12-01: "i keep accidentally starting a song with taunt"): a tap
+          // in a fight changes nothing; the binding fires once per hold.
+          (void)pressed;
+          static int hold_action[4] = {-1, -1, -1, -1}, hold_frames[4] = {};
           int best = -1, best_n = 0;
           for (int k = 0; k < MU_PAD_ACTIONS; ++k) {
             const uint16_t want = (uint16_t)mu_plugin::pad_action(k);
-            if (!want || (raw_buttons & want) != want || !(pressed & want) || (raw_buttons & (0x1000u | 0x0010u) & ~want)) continue;
+            if (!want || (raw_buttons & want) != want || (raw_buttons & (0x1000u | 0x0010u) & ~want)) continue;
             int n = 0; for (uint16_t b = want; b; b &= (uint16_t)(b - 1)) ++n;
             if (n > best_n) { best = k; best_n = n; }
           }
-          if (best >= 0) g_media_pad_key.store(kVk[best] | MU_MEDIA_KEY_PAD, std::memory_order_release);
+          if (best != hold_action[i]) { hold_action[i] = best; hold_frames[i] = 0; }
+          if (best >= 0 && ++hold_frames[i] == 20) g_media_pad_key.store(kVk[best] | MU_MEDIA_KEY_PAD, std::memory_order_release);
         }
       }
       const bool start_taken = g_ui_settings_chord_held[i] || g_ui_practice_chord_held[i] || g_ui_media_chord_held[i] ||

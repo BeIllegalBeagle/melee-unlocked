@@ -695,6 +695,25 @@ const MuMatchState* mu_slippi_match_state(void)
 
 /* Find Match Transfer Buffer: mode, 18 Shift-JIS bytes. FN_TX_FIND_MATCH first resets the game
  * prep data's game and tiebreak counters. */
+int mu_slippi_code_capacity(void)
+{
+    u8 ask = 0x4B, code[10] = { 0 };
+    unsigned int got = 0;
+    if (mu_slippi_state()->mode != MU_SLP_MODE_DIRECT) return 8;
+    if (mu_slippi_cmd(0xEF, &ask, 1, code, sizeof code, &got) == 0 && got == sizeof code && code[0]) return 32;
+    return 8;
+}
+
+void mu_slippi_find_opponent_text(int mode, const unsigned char* code, unsigned int bytes)
+{
+    if (mode == MU_SLP_MODE_DIRECT && bytes > 18 && bytes <= 64) {
+        u8 request[65] = { 0x6E };
+        memcpy(request + 1, code, bytes);
+        mu_slippi_cmd(0xEF, request, bytes + 1, NULL, 0, NULL);
+    }
+    mu_slippi_find_opponent(mode, code);
+}
+
 void mu_slippi_find_opponent(int mode, const unsigned char* code_sjis18)
 {
     u8 b[19];
@@ -2471,6 +2490,22 @@ typedef struct MuSplashData {
 extern unsigned char gmClassic_rt[];
 #define gmClassicIntroDataBuffer (*(MuSplashData*) gmClassic_rt)
 
+/* The cache has eight entries; a match can use six. Clear old seats so a later
+ * smaller game cannot retain a fighter's files, then preload every active port. */
+static void preload_match_fighters(struct GameCache* cache, const StartMeleeData* start)
+{
+    int i;
+    for (i = 0; i < 8; ++i) cache->entries[i].char_id = ChKind_None;
+    for (i = 0; i < 6; ++i) {
+        int kind;
+        if (start->players[i].slot_type >= 3) continue;
+        kind = start->players[i].ckind;
+        if (kind < 0 || kind >= ChKind_None) continue;
+        cache->entries[i].char_id = kind;
+        cache->entries[i].color = start->players[i].color;
+    }
+}
+
 /* SplashScenePrep. */
 static void splash_prep(GameModeState* state)
 {
@@ -2556,18 +2591,17 @@ static void splash_prep(GameModeState* state)
         if (d[0x10 + i] > 0x21) d[0x10 + i] = 0x21;
     }
 
-    /* Preload the fighters (p3/p4 only when the negotiated slot is used) and the stage. */
+    /* Every active fighter, including ports 5 and 6, must have its animation preloaded. */
     cache = lbDvd_GetPreloadCacheScene();
-    for (i = 0; i < 4; i++) {
-        if (i >= 2 && gi[0x60 + 0x24 * i + 1] >= 3) {
-            continue;
-        }
-        cache->game_cache.entries[i].char_id = start->players[i].ckind;
-        cache->game_cache.entries[i].color = start->players[i].color;
-    }
+    preload_match_fighters(&cache->game_cache, start);
     cache->game_cache.stkind = start->rules.stkind;
     lbDvd_80018254();
     lbDvd_80018C2C(199);
+    /* Animation files are requested with flag 8, which 199 does not include.
+     * Ports 5 and 6 are first queued on this splash, so their archives have to
+     * finish here. Otherwise the match loads them into the small fallback heap
+     * and stops before frame 1. */
+    lbDvd_80018C2C(8);
     lbDvd_80017700(4);
 
     /* The fighters' and the stage's sound banks. */
