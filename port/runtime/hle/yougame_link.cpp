@@ -5158,7 +5158,7 @@ Match find_match(const Search& search_in, const std::function<bool()>& cancel_re
   if (lobby_route) request = json::object();   // set with the ticket below (lobby_hold or lobby_ticket)
   // The queue's ticket admits this player to the match room; a renewal there asks for a match-admission
   // ticket (Teams, teamsLobby 1, 4 players, casual, the same key; no room, party or partySearch).
-  if (doubles_room) request = friends::doubles_match_ticket(lobby_key, search.doubles_match.ranked);
+  if (doubles_room) request = friends::doubles_match_ticket(lobby_key, search.doubles_match.ranked, search.doubles_match.local_partner);
 #ifdef MELEE_DOUBLES
   if (doubles_match) request = doubles::ticket(compat, team_room, 4);
   else
@@ -6159,8 +6159,9 @@ Match find_match(const Search& search_in, const std::function<bool()>& cancel_re
           queue_generation = party.generation;
           try {
             queue_ranked = lobby_session->ranked();
+            const bool couch = lobby_session->owns_local();
             const json queue_request = friends::doubles_queue_ticket(lobby_key, room_code, queue_generation,
-                                                                     lobby_session->owns_local() ? 1 : party.humans, queue_ranked);
+                                                                     couch ? 1 : party.humans, queue_ranked, couch);
             const json qt = ticket_bridge(queue_request, 15000);
             queue_url = qt.value("url", "");
             queue_pass = qt.value("ticket", "");
@@ -6248,6 +6249,7 @@ Match find_match(const Search& search_in, const std::function<bool()>& cancel_re
           next.doubles_match.room = matched_room;
           next.doubles_match.home = room_code;
           next.doubles_match.ranked = queue_ranked;
+          next.doubles_match.local_partner = lobby_session && lobby_session->owns_local();
           lobby_leave.handed_off = true;
           room->lobby_session = std::move(lobby_session);
           room->lobby_me = lobby_me;
