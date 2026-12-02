@@ -5252,7 +5252,7 @@ uint32_t g_replay_controls = 0;
 // no room for a second costume per fighter) and outside every snapshot (written only while the game
 // loads its costumes, before a match). host::ram_size grows to cover it so the GX decoder draws from it.
 namespace skin_visual {
-constexpr uintptr_t kMakerBase = MEM1_BASE + (64u << 20), kArenaBase = MEM1_BASE + (96u << 20);
+const uintptr_t kMakerBase = MEM1_BASE + (64u << 20), kArenaBase = MEM1_BASE + (96u << 20);
 constexpr uint32_t kArenaSize = 32u << 20;
 uint32_t g_used = 0;
 bool g_mapped = false, g_tried = false, g_maker_mapped_here = false;

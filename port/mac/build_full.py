@@ -91,6 +91,13 @@ def main():
             sys.exit(f'Missing on-disk input: {needed}')
     generate(['python3', 'tools/generate_fobj_host.py'], BUILD/'gen/FObjHost.cpp')
     generate(['python3', 'tools/native_recording_codes.py'], BUILD/'gen/native_recording_codes.h')
+    # Chat's hidden-word list as a header, the same text port/CMakeLists.txt writes; rewritten only when it changes.
+    words = (ROOT/'port/runtime/hle/chat_hidden_words.txt').read_text()
+    chat_words = ('// Generated from runtime/hle/chat_hidden_words.txt by port/CMakeLists.txt.\n#pragma once\n'
+                  f'namespace chat {{\ninline constexpr const char* kHiddenWords = R"WORDS({words})WORDS";\n}}\n')
+    chat_header = BUILD/'gen/chat_hidden_words.h'
+    if not chat_header.exists() or chat_header.read_text() != chat_words:
+        chat_header.write_text(chat_words)
     sources = []
     for directory in ['ppc', 'hle', 'host', 'gx']:
         sources += sorted(Path('port/runtime', directory).glob('*.cpp'))
