@@ -97,8 +97,15 @@ void submit_acknowledge_failure();
 // Warm-up room: go to Training from the online character select (the button), or back to the select.
 void submit_warmup();
 void submit_warmup_return();
+// Picture in picture + warm up (a Lobby's match, owner 11-28): the warm-up straight into Training against Fight a
+// pro's Fox specialist, playing, with the Fight a pro menu open over it (the pro for the last opponent's character when its
+// AI is missing). take_open_fight_a_pro: true once when that menu should open (the overlay opens it).
+void submit_warmup_pro();
+bool take_open_fight_a_pro();
 // The ARENA card on the YouGame Friends lobby's select (slippi_arena FromFriends): to the online select.
 void submit_arena_from_friends();
+// A launcher room starts on Direct's character select, before opening its arena.
+void submit_launcher_arena();
 // The main menu's cleanup came (the online select was left, or the player is passing through): true
 // when a search the player chose to keep goes on (slippi_online.cpp skips that cleanup then).
 bool keep_search_at_menu();
@@ -130,4 +137,7 @@ void set_native_bridge(NativeBridge bridge);
 using ContentBridge = void (*)(int mode, bool activate);
 void set_content_bridge(ContentBridge bridge);
 
+// The online menu's Lobbies page picked a lobby: at the main menu the YouGame Friends select by code opens (its Lobby
+// then goes to the pick, slippi::arena::join_when_open).
+void open_friends_select();
 }  // namespace slippi::native_practice

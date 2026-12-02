@@ -3,14 +3,19 @@
 // the match state each frame in the lobby, send local inputs and fetch remote ones each frame
 // in a match, and capture/load savestates around rollbacks.
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "lobby_code.h"
+#include "../host/mu_plugin.h"
+#include "slippi_arena.h"
 #include "slippi_agent_lock.h"
 #include "phillip_ai.h"
 #include "test_env.h"
+#include "menu_label_art.h"
 #include "slippi_online.h"
 #include "slippi_stage_pool.h"
 #include "gecko_session.h"
 #include "yougame_net_test.h"
 #include "yougame_link.h"
+#include "slippi_arena.h"   // the Lobby: a typed code under YouGame by code (note_direct_code)
 #include "yougame_lobby_setup.h"
 #include "yougame_lobby_screen.h"
 #include "yougame_unranked.h"
@@ -46,6 +51,9 @@
 #include "gx_core.h"
 #include "coming_soon_overlay.h"
 #include "cosmetic_mods.h"
+#include "controls.h"   // tap jump off and tilt stick: the exchange, the setup hash fold, the frozen word
+#include "chat.h"       // chat: the session it talks to and its lines over the match connection
+#include "controls_policy.h"
 #if MU_SQUAD
 // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
 #include "yougame_squad.h"
@@ -53,6 +61,7 @@
 #include "mod_profile.h"
 #endif
 #include "net_trace.h"
+#include "voice.h"   // D-pad Down is push to talk while voice chat runs
 #include "netplay_state.h"
 #include "early_input.h"
 #include "late_read.h"
@@ -75,6 +84,7 @@
 #include <unordered_set>
 
 namespace slippi::online {
+void controls_pump();   // tap jump off and tilt stick: the exchange (below), also run while a match is set up
 namespace {
 
 Config g_config;
@@ -238,6 +248,9 @@ bool yougame_online_mod_content(int mode) {
 // past those comes from a build with more content (m-ex adds its fighters and stages after them).
 constexpr uint64_t kBuildWaitMs = 3000;   // how long a mod build waits for the opponent's build message
 static void (*g_plain_opponent_handler)(bool, const char*) = nullptr;   // see set_plain_opponent_handler
+// This Direct match's opponent sent no build (Slippi Dolphin): the match plays the retail game. Set where
+// the build wait ends, cleared by every new search. Game thread.
+static bool g_plain_opponent_match = false;
 
 // Command ids live in native_slippi_bridge.h, shared with the native game's call path.
 
@@ -388,7 +401,7 @@ struct SetupHashState {
   bool have = false, agreed = false;
   MuSetupHash local{};
   uint64_t since_ms = 0;   // when this setup was first built: the wait for every peer's hash
-  int logged[REMOTE_PLAYER_MAX] = {-1, -1, -1};   // the last decision logged per peer
+  int logged[REMOTE_PLAYER_MAX] = {-1, -1, -1, -1, -1};   // the last decision logged per peer
   uint64_t logged_setup[REMOTE_PLAYER_MAX] = {};
   MuSetupHashPending pending[REMOTE_PLAYER_MAX] = {};   // a mismatch that has not stood long enough yet
   MuSetupHashWait wait[REMOTE_PLAYER_MAX] = {};         // each peer's latest hash: the wait counts from it too
@@ -431,6 +444,9 @@ static void stop_early_inputs() {
 }
 static int g_match_delay = 0;
 bool g_in_online_match = false;
+// Tap jump off and tilt stick (controls.h): set at the online game's first frame; the next character
+// select frame after it is the end of that match (the select is never polled during one).
+bool g_controls_match_running = false;
 namespace late_read { static void end(); }   // the late controller read (below): a game or its session is over
 // Warm-up room (warmup_park): the pair stays connected while the player is in Training.
 bool g_warmup_parked = false;
@@ -484,8 +500,8 @@ int32_t g_last_checksum_frame[REMOTE_PLAYER_MAX] = {};   // per remote: every pe
 // (yougame_lobby_setup.h finish_report).
 unsigned g_gone_ports = 0;
 int g_gone_own_frames = -1;   // -1 until the match's first leave, then whether every peer reads a player who left by their own frames
-static_assert(REMOTE_PLAYER_MAX == 3, "one entry each below");
-int32_t g_gone_last_frame[REMOTE_PLAYER_MAX] = {slippi::kNoFrame, slippi::kNoFrame, slippi::kNoFrame};   // per remote: its last frame, the first time it is read after leaving
+static_assert(REMOTE_PLAYER_MAX == 5, "one entry each below");
+int32_t g_gone_last_frame[REMOTE_PLAYER_MAX] = {slippi::kNoFrame, slippi::kNoFrame, slippi::kNoFrame, slippi::kNoFrame, slippi::kNoFrame};   // per remote: its last frame, the first time it is read after leaving
 static_assert(yougame::lobby::kSearchMode == Matchmaking::DIRECT, "the Friends lobby searches in Direct");
 
 // Real remote machines, bounded before indexing connection-scoped build and setup-hash arrays.
@@ -498,6 +514,36 @@ uint8_t bounded_remote_machine_count() {
 uint8_t bounded_remote_port_count() {
   return uint8_t(g_netplay ? std::min(g_netplay->RemotePortCount(), REMOTE_PLAYER_MAX) : bounded_remote_machine_count());
 }
+
+// Triples: P5 and P6's slot types (a human, or nobody past the players), then every port's costume
+// index (0x67) as mu_setup_ports gives the first four: same character and colour (or team) as an
+// earlier port counts up.
+void triples_setup_ports(std::vector<uint8_t>& block, size_t players, bool teams) {
+  if (block.size() < 0x60 + (size_t)PLAYER_COUNT_MAX * 0x24) return;
+  for (int i = SLIPPI_PLAYER_MAX; i < PLAYER_COUNT_MAX; ++i) block[0x61 + i * 0x24] = (size_t)i < players ? 0 : 3;
+  for (int i = 0; i < PLAYER_COUNT_MAX; ++i) {
+    const uint8_t* a = block.data() + 0x60 + i * 0x24;
+    uint8_t index = 0;
+    if (a[1] != 0) continue;
+    for (int j = 0; j < i; ++j) {
+      const uint8_t* b = block.data() + 0x60 + j * 0x24;
+      if (b[1] != 0) continue;
+      if ((a[0] == 0x13 ? 0x12 : a[0]) == (b[0] == 0x13 ? 0x12 : b[0]) && (teams ? a[9] == b[9] : a[3] == b[3])) ++index;
+    }
+    block[0x67 + i * 0x24] = index;
+  }
+}
+
+// A six-seat Friends room's match with 5 or 6 ports (people first, CPUs after: 4 people and 2 CPUs too).
+// Set with the match state from the room's frozen setup (prepare_online_match_state).
+static bool g_lobby_six = false;
+// A code match's team by port (its plan as played: Teams' colours included), -1 outside a team game. For the Arena's
+// report of a match of five or six, which is not recorded (slippi_arena plan_winners).
+static int g_match_teams6[6] = {-1, -1, -1, -1, -1, -1};
+// Triples: a match of 5 or 6 players. Its game gets the reply's Triples block and the match state's
+// Triples byte, and its setup hash covers six ports; any smaller match is exactly as before.
+bool triples_match() { return bounded_remote_port_count() > SLIPPI_REMOTE_MAX || g_lobby_six; }
+int setup_hash_ports() { return triples_match() ? PLAYER_COUNT_MAX : SLIPPI_PLAYER_MAX; }
 
 bool is_disconnected() { return !g_netplay || g_netplay->GetSlippiConnectStatus() != NetplayClient::ConnectStatus::CONNECTED; }
 bool chat_enabled() { return g_last_search.mode == Matchmaking::DIRECT ? (g_config.chat == 0 || g_config.chat == 1) : g_config.chat == 0; }
@@ -569,7 +615,10 @@ const char* offline_mode_name() {
 }
 
 void update_discord_presence(bool force = false) {
-  if (!host::discord::enabled() || yougame::session()) return;   // YouGame shows what its players are doing
+  // YouGame sessions too (owner 12-01: "Unranked \xC2\xB7" " vs <name>" as Brawl Online shows it): the mode and the opponent,
+  // with no join secret (YouGame invites come through YouGame).
+  if (!host::discord::enabled()) return;
+  const bool yg = yougame::session();
   // prepare_online_match_state runs this every frame the online menus are up. Rebuilding twice a
   // second is already far more often than Discord accepts an update. Every caller is on the
   // simulation thread (all of them are reached through handle()), so the static needs no guard.
@@ -581,24 +630,27 @@ void update_discord_presence(bool force = false) {
   host::discord::Presence p;
   // The join secret is this player's own Slippi connect code and never anything else. A presence is
   // public, and a connect code carries no network location; an IP address must never end up here.
-  const std::string my_code = g_user && g_user->IsLoggedIn() ? g_user->GetUserInfo().connect_code : std::string();
+  const std::string my_code = !yg && g_user && g_user->IsLoggedIn() ? g_user->GetUserInfo().connect_code : std::string();
   const bool searching = g_matchmaking && g_matchmaking->IsSearching();
   const bool in_match = g_in_online_match && !is_disconnected();
 
   if (in_match) {
-    p.details = mode_name(g_last_search.mode);
+    // Owner 12-01: as Brawl Online shows it, the mode and the opponent on top, the stock count under it.
     std::string opponent;
+    int other = -1;
     if (g_matchmaking)
       for (int i = 0; i < 4 && opponent.empty(); ++i)
-        if (i != (int)g_local_player_index) opponent = g_matchmaking->GetPlayerName((uint8_t)i);
-    p.state = opponent.empty() ? "In a match" : "vs " + opponent;
+        if (i != (int)g_local_player_index) { opponent = g_matchmaking->GetPlayerName((uint8_t)i); other = i; }
+    p.details = std::string(yg ? "YouGame " : "") + mode_name(g_last_search.mode) + (opponent.empty() ? "" : " \xC2\xB7" " vs " + opponent);
+    const int mine = slippi::live_stocks((int)g_local_player_index), theirs = slippi::live_stocks(other);
+    p.state = mine >= 0 && theirs >= 0 ? "Stocks " + std::to_string(mine) + " - " + std::to_string(theirs) : "In a match";
     p.party_size = 2; p.party_max = 2;
     // Keeps the Discord party id stable across the whole session. The party is full, so this only
     // names the party: no join secret is published while a match is running.
     p.join_code = my_code;
   } else if (searching) {
     const bool by_code = g_last_search.mode == Matchmaking::DIRECT || g_last_search.mode == Matchmaking::TEAMS;
-    p.details = mode_name(g_last_search.mode);
+    p.details = std::string(yg ? "YouGame " : "") + mode_name(g_last_search.mode);
     p.state = by_code ? "Waiting for a friend" : "Searching";
     p.party_size = 1; p.party_max = 2;
     if (by_code) p.join_code = my_code;   // a friend can join a code search, not a matchmaking queue
@@ -637,6 +689,7 @@ bool discord_join_pending() {
 // `why` matters only to a YouGame ranked set (yougame_link.h Leave): the game's own cleanup command
 // is the player leaving, the checks below drop a connection that broke or a match they refuse.
 void cleanup_connection(yougame::Leave why = yougame::Leave::Lost) {
+  g_lobby_six = false;   // the next match's state sets it again
   g_slippi_link.cancel([](const char* line) { host::log("%s", line); });
   // The match-state poll sets it after this cleanup; a game that ended because the opponent went keeps it
   // through the game's own cleanup that follows (g_unranked_left_in_game). Anything else clears it.
@@ -681,6 +734,8 @@ void cleanup_connection(yougame::Leave why = yougame::Leave::Lost) {
   g_squad_match_standards.clear();
 #endif
   gecko_session::disconnected();
+  controls::session_end();
+  g_controls_match_running = false;
 #ifdef YOUGAME_AGENT_TEST_HOOK
   yougame::agent_test::static_match.event(yougame::agent_test::StaticEvent::Cancel, true, [] {});
 #endif
@@ -971,6 +1026,10 @@ static int effective_delay() {
   return late_read::offer(chosen_delay());
 }
 
+// Slippi's reply has room for three remote players (RXB 0x22F); a Triples match's fourth and fifth
+// follow it.
+constexpr int kRxbRemotes = 3;
+
 void prepare_opponent_inputs(int32_t frame, bool should_skip, std::vector<uint8_t>& q) {
   q.clear();
   uint8_t frame_result = 1;
@@ -1007,54 +1066,73 @@ void prepare_opponent_inputs(int32_t frame, bool should_skip, std::vector<uint8_
   // remap; the YouGame result still needs which ports left.
   for (int i = 0; i < remote_count; ++i)
     if (results[i]->is_disconnected && results[i]->player_idx < PLAYER_COUNT_MAX) g_gone_ports |= 1u << results[i]->player_idx;
-  for (int i = 0; i < remote_count; ++i) {
+  for (int i = 0; i < remote_count && i < kRxbRemotes; ++i) {
     if (!results[i]->is_disconnected) { append_u32(q, (uint32_t)results[i]->checksum_frame); append_u32(q, results[i]->checksum); continue; }
     // A dropped player's checksums stop: the game gets someone else's current one to compare. Their
     // frames need no such trick, FillDroppedPlayerInputs keeps them current.
     append_u32(q, last_checksum_frame); append_u32(q, last_checksum);
   }
-  for (int i = remote_count; i < REMOTE_PLAYER_MAX; ++i) { append_u32(q, 0); append_u32(q, 0); }
+  for (int i = remote_count; i < kRxbRemotes; ++i) { append_u32(q, 0); append_u32(q, 0); }
   int offset[REMOTE_PLAYER_MAX] = {};
   int32_t latest_read[REMOTE_PLAYER_MAX] = {};
   for (int i = 0; i < remote_count; ++i) {
     offset[i] = std::max(0, (results[i]->latest_frame - frame) * PAD_FULL_SIZE);
     int32_t latest = std::min(results[i]->latest_frame, frame);
     latest_read[i] = latest;
-    append_u32(q, (uint32_t)latest);
+    if (i < kRxbRemotes) append_u32(q, (uint32_t)latest);
   }
-  for (int i = remote_count; i < REMOTE_PLAYER_MAX; ++i) { latest_read[i] = frame; append_u32(q, (uint32_t)frame); }
+  for (int i = remote_count; i < REMOTE_PLAYER_MAX; ++i) { latest_read[i] = frame; if (i < kRxbRemotes) append_u32(q, (uint32_t)frame); }
   append_u32(q, (uint32_t)*std::min_element(std::begin(latest_read), std::end(latest_read)));
+  // Per remote: its pads (oldest frame last), what the game loads when it has none for the frame
+  // (the latest), and the pads to predict each frame after its latest with: the latest input, or a
+  // newer input suggestion from that player. The game checks every prediction against the real
+  // input and rolls back if they differ.
   uint8_t latest_inputs[REMOTE_PLAYER_MAX][PAD_FULL_SIZE] = {};
+  std::vector<uint8_t> pads[REMOTE_PLAYER_MAX];
+  std::vector<uint8_t> predicted[REMOTE_PLAYER_MAX];
   for (int i = 0; i < REMOTE_PLAYER_MAX; ++i) {
-    std::vector<uint8_t> tx;
+    std::vector<uint8_t>& tx = pads[i];
     if (i < remote_count && offset[i] < (int)results[i]->data.size()) tx.assign(results[i]->data.begin() + offset[i], results[i]->data.end());
     tx.resize(PAD_FULL_SIZE * ROLLBACK_MAX_FRAMES, 0);
-    std::copy(tx.begin(), tx.begin() + PAD_FULL_SIZE, latest_inputs[i]);   // what the game loads when it has no input for the frame
-    q.insert(q.end(), tx.begin(), tx.end());
-  }
-  // Slippi 3.7.0. The frame each remote player's fighter despawns on, 0 if it does not: the game
-  // compares it with the frame it is processing, so it lands on the same frame for everyone, also in
-  // a rollback.
-  for (int i = 0; i < REMOTE_PLAYER_MAX; ++i) append_u32(q, i < remote_count ? (uint32_t)results[i]->despawn_frame : 0);
-  // The input to predict with for each of the frames after each player's latest: the latest input,
-  // or a newer input suggestion from that player. The game checks every prediction against the real
-  // input and rolls back if they differ.
-  for (int i = 0; i < REMOTE_PLAYER_MAX; ++i) {
+    std::copy(tx.begin(), tx.begin() + PAD_FULL_SIZE, latest_inputs[i]);
     uint8_t predictions[suggestions::kPredictedFrames][suggestions::kReportBytes];
     for (auto& p : predictions) std::memcpy(p, latest_inputs[i], PAD_FULL_SIZE);
     if (i < remote_count) suggestions::fill_predictions((size_t)i, latest_read[i], results[i]->is_disconnected, latest_inputs[i], predictions);
-    q.insert(q.end(), &predictions[0][0], &predictions[0][0] + sizeof predictions);
+    predicted[i].assign(&predictions[0][0], &predictions[0][0] + sizeof predictions);
   }
+  for (int i = 0; i < kRxbRemotes; ++i) q.insert(q.end(), pads[i].begin(), pads[i].end());
+  // Slippi 3.7.0. The frame each remote player's fighter despawns on, 0 if it does not: the game
+  // compares it with the frame it is processing, so it lands on the same frame for everyone, also in
+  // a rollback.
+  auto despawn = [&](int i) { return i < remote_count ? (uint32_t)results[i]->despawn_frame : 0u; };
+  for (int i = 0; i < kRxbRemotes; ++i) append_u32(q, despawn(i));
+  for (int i = 0; i < kRxbRemotes; ++i) q.insert(q.end(), predicted[i].begin(), predicted[i].end());
   // Random bits the game sends with its next pad and mixes into the RNG seed. Not from the match's
   // own generator: the opponent sees them and could work out that generator's state.
   { static std::random_device pad_rng_bits; q.push_back((uint8_t)(pad_rng_bits() & 0xFF)); }
+  // Triples (5 or 6 players, Source Port only): the early block at its full size with no entries
+  // (these matches take no early pads), then for remotes 4 and 5 their checksum pair, latest frame,
+  // pads, despawn frame and predicted pads, as Slippi's reply above has them for remotes 1 to 3.
+  if (host::game_image && triples_match()) {
+    q.insert(q.end(), (size_t)kRxbRemotes * (1 + host::early_input::kMaxEntries * (4 + PAD_FULL_SIZE)), 0);
+    for (int i = kRxbRemotes; i < REMOTE_PLAYER_MAX; ++i) {
+      if (i < remote_count && !results[i]->is_disconnected) { append_u32(q, (uint32_t)results[i]->checksum_frame); append_u32(q, results[i]->checksum); }
+      else if (i < remote_count) { append_u32(q, last_checksum_frame); append_u32(q, last_checksum); }
+      else { append_u32(q, 0); append_u32(q, 0); }
+      append_u32(q, (uint32_t)latest_read[i]);
+      q.insert(q.end(), pads[i].begin(), pads[i].end());
+      append_u32(q, despawn(i));
+      q.insert(q.end(), predicted[i].begin(), predicted[i].end());
+    }
+    return;
+  }
   // Early inputs, Source Port only (its online code is native and reads past Slippi's reply; the
   // Static Recomp's game code reads the fixed reply and must get exactly that): per remote, a count
   // and then entries of target pad frame + 12-byte pad, for frames after that remote's latest
   // confirmed one. The game predicts a not-yet-confirmed frame from the newest entry up to it.
   if (host::game_image && early_inputs_accept()) {
     std::vector<host::early_input::Entry> entries;
-    for (int i = 0; i < REMOTE_PLAYER_MAX; ++i) {
+    for (int i = 0; i < kRxbRemotes; ++i) {
       entries.clear();
       if (i < remote_count && !results[i]->is_disconnected) g_netplay->EarlyPads(i, latest_read[i], entries);
       if (entries.size() > (size_t)host::early_input::kMaxEntries) entries.resize(host::early_input::kMaxEntries);
@@ -1153,12 +1231,16 @@ void handle_online_inputs(const uint8_t* payload, uint32_t size, std::vector<uin
     if (yougame::session()) yougame::game_started(g_game_facts.rng, g_game_facts.stage);   // the room records this game's result
 #endif
     host::log("slippi: online game starts, delay %d frames, direct peer to peer", (int)delay);
+    // A match of five or six is not recorded: the Arena room hears its start here (its end from the Game End record).
+    if (triples_match()) slippi::arena::triples_started((uint32_t)g_game_facts.rng ^ 0x5A17u);
     const int chosen_for_game = chosen_delay();
     g_latched_delay = (int)delay;   // the delay the game took: every later answer this match agrees with it
     late_read::begin((int)delay, chosen_for_game);
     g_in_online_match = true;
     g_friends_lobby.note.clear();
     gecko_session::match_started();   // the agreed Gecko codes, decided from both locks
+    g_controls_match_running = true;
+    controls::match_started();   // answers count from the next match on
     if (g_user) g_user->ResetOnlineCompatibility();  // the next game needs its own fresh check
     host::input_mark_match_start();
     // Early inputs: watch the controller for the match. Sent only to peers whose build takes them.
@@ -1169,7 +1251,8 @@ void handle_online_inputs(const uint8_t* payload, uint32_t size, std::vector<uin
     if (g_matchmaking) for (const auto& player : g_matchmaking->GetPlayerInfo()) bot_in_game |= player.is_bot;
     const bool suggest = early_inputs_enabled() && !bot_in_game;
     suggestions::start_game(suggest, bounded_remote_port_count());
-    if (early_inputs_enabled()) host::early_input::start(send_early_pad, suggest ? send_suggestion : nullptr);
+    // Triples matches take no early pads (the game reply has no room for five remotes' early pads).
+    if (early_inputs_enabled() && !triples_match()) host::early_input::start(send_early_pad, suggest ? send_suggestion : nullptr);
     g_local_checksums.clear(); g_checksums_compared = 0; g_checksums_mismatched = 0; g_trace_desync_pending = false; std::fill(std::begin(g_last_checksum_frame), std::end(g_last_checksum_frame), 0);
     g_gone_ports = 0;
     g_gone_own_frames = -1;
@@ -1247,7 +1330,7 @@ void handle_online_inputs(const uint8_t* payload, uint32_t size, std::vector<uin
     held = dpad;
     if (pressed & 1) mark(2);
     if (pressed & 2) mark(3);
-    if (pressed & 4) mark(4);
+    if ((pressed & 4) && !(host::voice::session_active() && host::voice::settings().dpad_down)) mark(4);   // else push to talk
   }
   std::memcpy(g_trace_record.pad, inputs, PAD_DATA_SIZE);
   g_trace_open = true;
@@ -1298,6 +1381,9 @@ int g_older_offer_mode = -1;   // YouGame is on an older release: the mode Start
 // once on its next entry (CMD_YOUGAME_FRIENDS_MENU 14) to put the cursor on Friends, not Slippi.
 std::atomic<bool> g_friends_css{false};
 
+struct DirectEntryText { std::string sjis; uint64_t at = 0; };
+DirectEntryText g_direct_entry;
+
 void start_find_match(const uint8_t* payload, const std::string& friend_room = {}) {
   if (!friend_room.empty()) g_friends_css = true;
   Matchmaking::MatchSearchSettings search;
@@ -1340,6 +1426,9 @@ void start_find_match(const uint8_t* payload, const std::string& friend_room = {
                            !native_profile_mode_error(effective_profile(), (int)Matchmaking::UNRANKED, false);
   std::string sj((const char*)payload + 1, 18);
   sj.erase(std::find(sj.begin(), sj.end(), '\0'), sj.end());
+  if (search.mode == Matchmaking::DIRECT && g_direct_entry.at && time_ms() - g_direct_entry.at < 5000)
+    sj = std::move(g_direct_entry.sjis);
+  g_direct_entry = {};
   const ArenaNext arena = std::move(g_arena_next);
   g_arena_next = ArenaNext{};
   search.arena_ffa = g_arena_ffa_next || arena.ffa;
@@ -1358,6 +1447,11 @@ void start_find_match(const uint8_t* payload, const std::string& friend_room = {
   }
   if (arena.fighters.empty()) {
     if (search.mode == Matchmaking::DIRECT) g_direct_codes->AddOrUpdateCode(shiftjis_to_utf8(sj));
+    // The Lobby (owner 11-27): under YouGame with no app, a typed code also takes this player to that friend's lobby,
+    // wherever they are, with nothing for them to accept; the room plays the match from there (watching first when
+    // one is on). A friend who typed this player's code back still meets them in a plain Direct pair.
+    if (search.mode == Matchmaking::DIRECT && yougame::session() && !yougame::friends_flow() && friend_room.empty())
+      slippi::arena::note_direct_code(shiftjis_to_utf8(sj));
     else if (search.mode == Matchmaking::TEAMS && friend_room.empty()) g_teams_codes->AddOrUpdateCode(shiftjis_to_utf8(sj));
   }
   search.connect_code = sj;
@@ -1390,6 +1484,7 @@ void start_find_match(const uint8_t* payload, const std::string& friend_room = {
 #endif
   g_last_search = search;
   // A new search: whoever answers may be on this build with the same mod, so the mod shows again.
+  g_plain_opponent_match = false;
   if (g_plain_opponent_handler) g_plain_opponent_handler(false, nullptr);
   // Restoring the mod view may change the pool since CSS requested its random stage.
   if (use_ranked_rules(search.mode) && g_local_selections.is_stage_selected && g_local_random_stage)
@@ -1446,6 +1541,7 @@ bool start_lobby_search() {
   search.lobby_control = lobby.control;
   lobby.dropped = false;   // this search takes the parked room back (ENTER, or READ after a drop)
   g_last_search = search;
+  g_plain_opponent_match = false;
   if (g_plain_opponent_handler) g_plain_opponent_handler(false, nullptr);
   host::cosmetics::freeze_for_online_session();
   // A client whose last search ended (a refused ticket leaves it in the error state) still holds its
@@ -1637,8 +1733,13 @@ int build_verdict(uint8_t remote_count, std::string* why) {
       const int verdict = native_yougame_online_build_verdict(g_local_build.mod_view, g_local_build.fingerprint,
           rb.received, rb.mod_view, rb.fingerprint, since != 0 && now - since >= kBuildWaitMs);
       if (verdict < 0) {
-        *why = rb.received ? "YouGame Ranked/Unranked requires the same build: both vanilla or the same verified mod"
-                           : "Could not verify your opponent's build. YouGame Ranked/Unranked requires matching verified builds";
+        // Whose side differs, and what to do (11-29 report: "none of them are toggled on", the old line named neither).
+        host::log("yougame: build mismatch: mine %s %.24s, theirs %s %.24s", g_local_build.mod_view ? "mod" : "vanilla",
+                  g_local_build.fingerprint.c_str(), rb.mod_view ? "mod" : "vanilla", rb.fingerprint.c_str());
+        *why = !rb.received ? "Could not verify your opponent's build. Search again to find another player."
+             : g_local_build.mod_view && !rb.mod_view ? "Your game has a mod on, your opponent's is vanilla. Turn mods off in the launcher's Mods page, then search again."
+             : !g_local_build.mod_view && rb.mod_view ? "Your opponent's game has a mod on and yours is vanilla. Search again to find another player."
+             : "You and your opponent have different mods on. Search again, or both turn the same mod on.";
         return -1;
       }
       if (verdict == 0) waiting = true;
@@ -1687,6 +1788,7 @@ int build_verdict(uint8_t remote_count, std::string* why) {
   // in). Slippi Dolphin plays the retail game unless the player says it has the same mod, so the
   // match starts on the retail game: the host switches this side's files before any are loaded for it.
   static uint64_t logged_for = 0;
+  g_plain_opponent_match = true;
   if (logged_for != since) {
     logged_for = since;
     host::log("slippi: the opponent sent no build (Slippi Dolphin); this Direct match plays the retail game without %s",
@@ -1728,7 +1830,7 @@ uint64_t setup_inputs_hash(const std::vector<PlayerSelections>& sent, const int*
   }
   h = mu_fnv64_u8(h, room_teams_used);
   if (room_teams_used)
-    for (int i = 0; i < PLAYER_COUNT_MAX; ++i) h = mu_fnv64_u8(h, (unsigned)(room_teams[i] + 1));
+    for (int i = 0; i < setup_hash_ports(); ++i) h = mu_fnv64_u8(h, (unsigned)(room_teams[i] + 1));
   return mu_fnv64_bytes(h, squad.data(), squad.size());
 }
 
@@ -1748,7 +1850,7 @@ uint64_t setup_inputs_hash(const std::vector<PlayerSelections>& sent, const int*
 // hold different setups for one match refuse it.
 uint64_t setup_block_hash(std::vector<uint8_t> block, unsigned players, uint32_t rng, uint16_t alt_stage,
                           const std::vector<uint8_t>& squad, const std::string& squad_budget, uint64_t lobby = 0) {
-  for (int i = 0; i < PLAYER_COUNT_MAX; ++i) {
+  for (int i = 0; i < setup_hash_ports(); ++i) {
     const size_t record = 0x60 + (size_t)i * 0x24;
     if (record + 0x24 > block.size() || mu_setup_record_hashed(block[record + 1])) continue;   // 0x61: 0 human, 1 CPU
     const uint8_t type = block[record + 1];
@@ -1758,7 +1860,7 @@ uint64_t setup_block_hash(std::vector<uint8_t> block, unsigned players, uint32_t
   uint64_t h = mu_fnv64_bytes(MU_FNV64_OFFSET, "mu-setup-1", 10);
   h = mu_fnv64_u8(h, (unsigned)g_last_search.mode);
   h = mu_fnv64_u8(h, players);
-  for (int i = 0; i < PLAYER_COUNT_MAX; ++i) {
+  for (int i = 0; i < setup_hash_ports(); ++i) {
     h = mu_fnv64_u8(h, (unsigned)i);
     for (int field : {0x61, 0x60, 0x63, 0x67, 0x69}) h = mu_fnv64_u8(h, block[field + i * 0x24]);
   }
@@ -1857,6 +1959,58 @@ int setup_hash_gate(uint8_t remote_count, uint64_t inputs, uint64_t setup, std::
 uint32_t g_last_match_state_retrace = 0;
 std::atomic<bool> g_online_menu_visible{false};
 
+// Tap jump off and tilt stick (controls.h): this connection counts as a YouGame match. Hidden test runs
+// may make a local-peer pair count as one (MELEE_TEST_CONTROLS_YOUGAME=1); a player's game never can.
+bool controls_yougame() {
+  if (!g_netplay) return false;
+  const char* as_yougame = controls::test_run() ? host::test_env::getenv("MELEE_TEST_CONTROLS_YOUGAME") : nullptr;
+  return g_netplay->yougame_peer() || (as_yougame && as_yougame[0] == '1');
+}
+// Every machine runs the exchange here: this game offers it, every peer's build announced it with a
+// setup hash, and the mode allows it. Built only from what every machine knows alike.
+bool controls_expected() {
+  if (!g_netplay || !controls::advertise()) return false;
+  const int remotes = bounded_remote_machine_count();
+  if (remotes <= 0) return false;
+  for (int i = 0; i < remotes; ++i) {
+    const auto rb = g_netplay->GetRemoteBuild(i);
+    // Players 5 and 6 (Triples) take no control options yet (controls_pump: the session never begins), so
+    // nothing is on its way: the start must not wait for it.
+    if (!rb.received || !rb.controls || !rb.setup_hash || rb.port > 3) return false;
+  }
+  if (g_netplay->LocalPlayerPort() > 3) return false;
+  return controls::policy::exchange((int)g_last_search.mode, controls_yougame());
+}
+// When the exchange began waiting to settle with both sides ready (0: not waiting).
+uint64_t g_controls_wait_since = 0;
+constexpr uint64_t kControlsSettleMs = 20000;   // longer than the answer window (controls::kAskSeconds) and the own-options hold
+
+// Tap jump off and tilt stick (controls.h): which offer each in-game port plays with. Without a Friends
+// lobby setup each person's machine plays its own port. With one, a person's seat plays its own
+// machine's offer and a partner seat on the same machine (Kind::Local) plays its owner's; CPUs and
+// Pro AI seats play the default controls. Every machine holds the same setup, so the same answer.
+void controls_freeze(const yougame::lobby::Plan* plan) {
+  int owner[4] = {-1, -1, -1, -1};
+  if (plan) {
+    for (int i = 0; i < plan->ports && i < 4; ++i) {
+      const auto& seat = plan->port[i];
+      if (seat.pro >= 0) continue;
+      if (seat.kind == yougame::lobby::Kind::Human) owner[i] = i;
+      else if (seat.kind == yougame::lobby::Kind::Local && i > 0 && plan->port[i - 1].kind == yougame::lobby::Kind::Human &&
+               plan->port[i - 1].connection_id == seat.connection_id)
+        owner[i] = i - 1;
+    }
+  } else if (g_netplay) {
+    const int local = g_netplay->LocalPlayerPort();
+    if (local >= 0 && local < 4) owner[local] = local;
+    for (int i = 0; i < bounded_remote_machine_count(); ++i) {
+      const auto rb = g_netplay->GetRemoteBuild(i);
+      if (rb.received && rb.port < 4) owner[rb.port] = rb.port;
+    }
+  }
+  controls::freeze(owner);
+}
+
 void prepare_online_match_state(std::vector<uint8_t>& q) {
   // The guest polls again on returning to CSS. End the match flag, retaining the peer and room.
   if (g_in_online_match && yougame::unranked::keep_css(yougame::active(), (int)g_last_search.mode)) {
@@ -1902,6 +2056,11 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
       else if (mm_state == Matchmaking::ERROR_ENCOUNTERED) why = " (" + g_matchmaking->GetErrorMessage() + ")";
       host::log("slippi: match state %s -> %s%s", reported < 0 || reported > 5 ? "start" : names[reported],
                 n >= 0 && n <= 5 ? names[n] : "unknown", why.c_str());
+      // A match found (owner 12-01: "when a match connects I want the icon to blink and bring me back in game"):
+      // once, as it connects, while the game is behind another window.
+      if ((mm_state == Matchmaking::OPPONENT_CONNECTING || mm_state == Matchmaking::CONNECTION_SUCCESS) &&
+          reported != (int)Matchmaking::OPPONENT_CONNECTING && reported != (int)Matchmaking::CONNECTION_SUCCESS)
+        host::window_match_alert();
       reported = n;
     }
   }
@@ -2062,13 +2221,17 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
   // The Friends lobby's frozen setup (yougame_lobby_setup.h): when there is one, it defines the match.
   const yougame::FriendsLobby lobby = yougame::friends_lobby();
   const yougame::lobby::Plan* lobby_plan = lobby.open && lobby.plan && lobby.plan->ok ? lobby.plan.get() : nullptr;
+  g_lobby_six = lobby_plan && lobby_plan->ports > SLIPPI_PLAYER_MAX;
   uint64_t setup_lobby = 0;
   uint64_t setup_inputs = 0;
   std::vector<uint8_t> setup_squad;   // the Squad Strike setup bytes, empty when it is not live
   std::string setup_budget;           // with them, this side's squad budget identity (setup hash only)
-  std::array<int, PLAYER_COUNT_MAX> lobby_colors;   // a Doubles lobby match: each machine's colour, by port
+  std::array<int, SLIPPI_PLAYER_MAX> lobby_colors;   // a Doubles lobby match: each machine's colour, by port
   lobby_colors.fill(-1);
   std::vector<PlayerSelections> code_picks;   // a code match: each port's selections as sent (people's picks)
+  // A code match: each machine's team colour on its own port as its selection sent it (Teams' colours, below).
+  std::array<int, 6> sel_team;
+  sel_team.fill(-1);
   if (local_ready && remote_ready) {
     bool decider = g_netplay->IsDecider();
     uint8_t remote_count = bounded_remote_machine_count();
@@ -2082,19 +2245,22 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
     // A Doubles lobby match: each machine's team colour, by its own port (lobby::doubles_colors), from the
     // selections as they arrived (the frozen picks below replace them in `ordered`).
     if (lobby_plan) {
-      if (lps.player_idx < PLAYER_COUNT_MAX) lobby_colors[lps.player_idx] = lps.team_id;
-      for (int i = 0; i < remote_count; ++i) if (rps[i].player_idx < PLAYER_COUNT_MAX) lobby_colors[rps[i].player_idx] = rps[i].team_id;
+      if (lps.player_idx < SLIPPI_PLAYER_MAX) lobby_colors[lps.player_idx] = lps.team_id;
+      for (int i = 0; i < remote_count; ++i) if (rps[i].player_idx < SLIPPI_PLAYER_MAX) lobby_colors[rps[i].player_idx] = rps[i].team_id;
     }
     std::vector<PlayerSelections*> ordered(lobby_plan ? lobby_plan->humans : remote_count + 1, nullptr);
     if (lps.player_idx < ordered.size()) ordered[lps.player_idx] = &lps;
     for (int i = 0; i < remote_count; ++i) if (rps[i].player_idx < ordered.size()) ordered[rps[i].player_idx] = &rps[i];
+    for (size_t port = 0; port < ordered.size() && port < sel_team.size(); ++port) if (ordered[port]) sel_team[port] = ordered[port]->team_id;
     if (lobby_plan) {
       // Selection messages remain one per machine. The frozen setup supplies every human port,
       // including local partners; readiness above still waits for each real connection's lock-in.
       frozen_selections.resize(lobby_plan->humans);
       for (int port = 0; port < lobby_plan->humans; ++port) {
         // A code match: a person's own pick stands (their selections); only a Pro AI seat's is the setup's.
-        if (lobby_plan->code_match && lobby_plan->port[port].pro < 0 && ordered[port]) continue;
+        // A couch player (an Arena room's extra controller, owner 11-28) has no door of their own: the room's pick.
+        const bool couch = lobby_plan->port[port].id.rfind("couch:", 0) == 0;
+        if (lobby_plan->code_match && lobby_plan->port[port].pro < 0 && !couch && ordered[port]) continue;
         auto& pick = frozen_selections[port];
         pick.player_idx = uint8_t(port); pick.character_id = uint8_t(lobby_plan->port[port].pick.ch);
         pick.character_color = uint8_t(lobby_plan->port[port].pick.color);
@@ -2210,7 +2376,11 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
     bool all_same_team = true;
     for (auto* s : ordered) if (s->team_id != first_team) all_same_team = false;
     static const uint8_t perms[6][4] = {{0, 0, 1, 1}, {1, 1, 0, 0}, {0, 1, 1, 0}, {1, 0, 0, 1}, {0, 1, 0, 1}, {1, 0, 1, 0}};
-    const uint8_t* team_assign = perms[rng_offset % 6];
+    // Triples: 3 against 3 (or 3 against 2), dealt the same way from the match's RNG offset.
+    static const uint8_t perms6[6][6] = {{0, 0, 0, 1, 1, 1}, {1, 1, 1, 0, 0, 0}, {0, 1, 0, 1, 0, 1},
+                                         {1, 0, 1, 0, 1, 0}, {0, 1, 1, 0, 0, 1}, {1, 0, 0, 1, 1, 0}};
+    const bool triples = ordered.size() > (size_t)SLIPPI_PLAYER_MAX;
+    const uint8_t* team_assign = triples ? perms6[rng_offset % 6] : perms[rng_offset % 6];
     bool teams = g_last_search.mode == Matchmaking::TEAMS && !arena_ffa;
     std::array<int, PLAYER_COUNT_MAX> room_teams;
     room_teams.fill(-1);
@@ -2268,8 +2438,8 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
     // The block is kept between matches, and a Friends lobby setup writes bytes no other match does
     // (P1/P2 slot types, CPU kind and level, the rules bit): back to the shipped block's first. They
     // are hashed, so two machines with different pasts would otherwise refuse the match.
-    for (int i = 0; i < 4; ++i) {
-      if (i < 2) block[0x61 + i * 0x24] = shipped[0x61 + i * 0x24];
+    for (int i = 0; i < PLAYER_COUNT_MAX; ++i) {
+      if (i < 2 || i >= SLIPPI_PLAYER_MAX) block[0x61 + i * 0x24] = shipped[0x61 + i * 0x24];
       block[0x6E + i * 0x24] = shipped[0x6E + i * 0x24];
       block[0x6F + i * 0x24] = shipped[0x6F + i * 0x24];
     }
@@ -2284,11 +2454,29 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
 #endif
       block[0x60 + s->player_idx * 0x24] = s->character_id;
       block[0x63 + s->player_idx * 0x24] = s->character_color;
+      // Direct against Slippi Dolphin plays the retail game (build_verdict), but the select showed the
+      // mod's costumes: ACE and Akaneia add two per fighter (Fox's 5th is PlFxYe.dat), a file the
+      // retail game does not have, and loading it stopped the game ("Cannot open file", lbfile.c,
+      // 11-27 reports). Dolphin's game has only Melee's own costumes: the default one is worn.
+      if (g_plain_opponent_match && s->character_id < MU_LOBBY_CHARS) {
+        const int own = mu_lobby_costumes_melee(s->character_id);
+        if (own > 0 && s->character_color >= own) {
+          block[0x63 + s->player_idx * 0x24] = 0;
+          host::log("slippi: P%d colour %u is a costume only the mod has; the retail game wears the default",
+                    s->player_idx + 1, (unsigned)s->character_color);
+        }
+      }
       block[0x67 + s->player_idx * 0x24] = 0;
       block[0x69 + s->player_idx * 0x24] = team;
     }
     // P3/P4's slot types, then the costume indices over this match's human ports (mu_setup_hash.h).
     mu_setup_ports(block.data(), block.size(), uint8_t(ordered.size() - 1), teams ? 1 : 0);
+    // Triples: P5/P6's slot types, and the costume indices over all six ports by the same rule.
+    if (triples) triples_setup_ports(block, ordered.size(), teams);
+    // Any other match: P5 and P6 as shipped (a Triples match before this one wrote them).
+    else if (block.size() >= 0x60 + (size_t)PLAYER_COUNT_MAX * 0x24 && shipped.size() == block.size())
+      std::copy(shipped.begin() + 0x60 + SLIPPI_PLAYER_MAX * 0x24, shipped.begin() + 0x60 + PLAYER_COUNT_MAX * 0x24,
+                block.begin() + 0x60 + SLIPPI_PLAYER_MAX * 0x24);
     block[0x8] = teams ? 1 : 0;
     block[0xE] = (uint8_t)(stage_id >> 8); block[0xF] = (uint8_t)stage_id;
     // Direct pauses (Slippi's rule) unless a player turned it off and every build reads that (PauseOff).
@@ -2305,14 +2493,14 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
     bool stage_selection_mode = g_last_search.mode == Matchmaking::DIRECT || g_last_search.mode == Matchmaking::TEAMS;
     if (!stage_selection_mode) alt_stage_mode = 0;
     // Every game starts at 4 stocks and 0%; the timer is written below.
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < (triples ? PLAYER_COUNT_MAX : SLIPPI_PLAYER_MAX); ++i) {
       block[0x62 + i * 0x24] = 4;
       block[0x70 + i * 0x24] = 0; block[0x71 + i * 0x24] = 0;
     }
     // One line per distinct match setup (this runs every frame both sides are ready), so multi-
     // instance test logs show the teams, characters and stage every peer agreed on.
     {
-      char setup[160];
+      char setup[260];
       int len = std::snprintf(setup, sizeof setup, "%steams %d stage %u rng %08X:", arena_ffa ? "free-for-all " : "", teams ? 1 : 0,
                               (unsigned)stage_id, rng_offset);
       for (int i = 0; i < PLAYER_COUNT_MAX && len > 0 && len < (int)sizeof setup; ++i)
@@ -2358,6 +2546,8 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
     // Doubles: the room's pairs wear the colours their players chose (lobby::doubles_colors). Hashed with
     // the block: a machine that mapped other colours refuses the match, never plays a different one.
     const auto team_colors = yougame::lobby::doubles_colors(*lobby_plan, lobby_colors);
+    int match_stage = lobby_plan->stage;
+    int frozen_alt = 0;   // B-1557: the code match's frozen Stadium mode, when every peer plays it
     if (lobby_plan->code_match) {
       // A code match: each person's own pick from the select (sent_selections, by port); the Pro AI seats
       // keep the setup's. Hashed with the block, so a machine with other picks refuses the match.
@@ -2367,19 +2557,86 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
         picked.port[port].pick.ch = code_picks[port].character_id;
         picked.port[port].pick.color = code_picks[port].character_color;
       }
+      if (lobby_plan->colour_teams) {
+        // Teams (owner 11-28): each machine's team colour on the select makes the teams; its couch player or Pro AI
+        // wears the same. Every machine holds the same selections, so every machine reads the same teams, and every
+        // machine refuses uneven ones alike (3 teams of 2, 2 of 3, 2 of 2 play).
+        int count[3] = {0, 0, 0};
+        // Nobody changed colour (every machine sent the same one): the room's own split (the first half against the
+        // second, a PC's two players together). Otherwise the colours as chosen.
+        bool one_colour = true;
+        for (int port = 1; port < picked.ports; ++port)
+          if (picked.port[port].local_index == 0 && sel_team[(size_t)port] != sel_team[0]) one_colour = false;
+        for (int port = 0; port < picked.ports; ++port) {
+          auto& x = picked.port[port];
+          if (one_colour) { /* the plan's team stands */ }
+          else if (x.local_index == 1 && port > 0) x.pick.team = picked.port[port - 1].pick.team;
+          else if (sel_team[(size_t)port] >= 0 && sel_team[(size_t)port] <= 2) x.pick.team = sel_team[(size_t)port];
+          if (x.pick.team >= 0 && x.pick.team <= 2) ++count[x.pick.team];
+        }
+        int teams_in = 0, size = 0;
+        bool even = true;
+        for (int c : count) {
+          if (!c) continue;
+          ++teams_in;
+          if (size && c != size) even = false;
+          size = c;
+        }
+        if (teams_in < 2 || !even) {
+          char why[160];
+          std::snprintf(why, sizeof why, "Uneven teams (%d red, %d blue, %d green): every team needs the same number. Pick again",
+                        count[0], count[1], count[2]);
+          host::log("slippi: arena teams refused: %s", why);
+          cleanup_connection();
+          g_forced_error = why;
+          prepare_online_match_state(q);
+          return;
+        }
+        host::log("slippi: arena teams by colour: %d red, %d blue, %d green", count[0], count[1], count[2]);
+      }
+      // The stage the people picked (player report 11-26: every pick gave the room's own draw): the first
+      // person's by port, as in a plain Direct match; the room's draw when nobody picked a legal one
+      // (a 3 or 4 fighter game never plays Fountain of Dreams). Every machine holds the same sent picks,
+      // so all take the same stage. Only when every peer's build does the same (MU_BUILD_CAPS4_ARENA_STAGE_PICK).
+      bool every_peer_picks = remote_count > 0, every_peer_frozen = remote_count > 0 && frozen_stadium_advertised();
+      for (int i = 0; i < remote_count; ++i) {
+        const auto rb = g_netplay->GetRemoteBuild(i);
+        if (!rb.received || !rb.arena_stage_pick) every_peer_picks = false;
+        if (!rb.received || !rb.frozen_stadium) every_peer_frozen = false;
+      }
+      int picked_alt = 0;   // the played pick's own Stadium mode (frozen), B-1557
+      if (every_peer_picks) {
+        for (int port = 0; port < picked.humans && port < (int)code_picks.size(); ++port) {
+          if (picked.port[port].pro >= 0 || picked.port[port].id.rfind("couch:", 0) == 0) continue;
+          const auto& s = code_picks[port];
+          if (!s.is_stage_selected || !yougame::lobby::stage_ok(s.stage_id) || s.stage_id == stage_pool::kFountain) continue;
+          picked.stage = s.stage_id;
+          picked_alt = s.alt_stage_mode;
+          break;
+        }
+        if (picked.stage != lobby_plan->stage)
+          host::log("slippi: arena room match plays the picked stage %d (the room drew %d)", picked.stage, lobby_plan->stage);
+      }
+      match_stage = picked.stage;
+      if (every_peer_frozen && picked.stage == 3) frozen_alt = picked_alt;
+      else if (picked.stage == 3 && picked_alt) host::log("slippi: frozen Pokemon Stadium picked, but a peer's build plays it unfrozen");
+      for (int i = 0; i < 6; ++i) g_match_teams6[i] = i < picked.ports && picked.rules.teams ? picked.port[i].pick.team : -1;
       yougame::lobby::apply(picked, block.data(), block.size(), timer, g_lobby_costumes.data(), &team_colors);
     } else {
       yougame::lobby::apply(*lobby_plan, block.data(), block.size(), timer, g_lobby_costumes.data(), &team_colors);
     }
     rng_offset = lobby_plan->seed;
-    alt_stage_mode = 0;
+    // B-1557: a code match on the frozen Pokemon Stadium the people picked plays it frozen, when every peer's build
+    // does the same (MU_BUILD_CAPS4_FROZEN_STADIUM: the mode is in the setup hash); otherwise it plays unfrozen.
+    alt_stage_mode = lobby_plan->code_match && match_stage == 3 && frozen_alt ? (uint16_t)frozen_alt : 0;
+    if (alt_stage_mode) host::log("slippi: arena room match plays the frozen Pokemon Stadium (mode %u)", (unsigned)alt_stage_mode);
     setup_inputs = yougame::lobby::inputs_hash(*lobby_plan);
     setup_lobby = yougame::lobby::setup_digest(*lobby_plan);
     {
       static std::string last;
       char line[192];
       int len = std::snprintf(line, sizeof line, "match %s stage %d seed %08X friendly fire %s:", lobby_plan->match_id.c_str(),
-                              lobby_plan->stage, lobby_plan->seed, lobby_plan->rules.friendly_fire ? "on" : "off");
+                              match_stage, lobby_plan->seed, lobby_plan->rules.friendly_fire ? "on" : "off");
       for (int i = 0; i < lobby_plan->ports && len > 0 && len < (int)sizeof line; ++i)
         len += std::snprintf(line + len, sizeof line - len, " P%d %s char %u team %u", i + 1,
                              block[0x61 + i * 0x24] == 1 ? "cpu" : "human", block[0x60 + i * 0x24], block[0x69 + i * 0x24]);
@@ -2389,19 +2646,46 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
     // Doubles: the room's teams, not the colours they wore (as the 4-peer route keeps them).
     if (lobby_plan->doubles)
       for (int i = 0; i < 4; ++i) g_game_facts.teams[i] = i < lobby_plan->ports ? lobby_plan->port[i].pick.team : -1;
-    g_game_facts.stage = (uint16_t)lobby_plan->stage;
+    g_game_facts.stage = (uint16_t)match_stage;
     g_game_facts.rng = rng_offset;
     g_game_facts.characters[0] = block[0x60];
     g_game_facts.characters[1] = block[0x60 + 0x24];
   }
+  // A Friends lobby plays its host's items and damage (the host's Item Switch and Rules screens), when every
+  // peer's build does (MU_BUILD_CAPS4_LOBBY_RULES): they are in the block, so the setup hash checks them.
+  // Only once both sides are ready: the peers' builds are known then (before it, the connection is still being made).
+  bool lobby_rules = setup_built && g_netplay && lobby_plan && lobby_plan->rules_x_on && !lobby_plan->doubles && !lobby_plan->code_match;
+  for (int i = 0; lobby_rules && i < bounded_remote_machine_count(); ++i) {
+    const auto rb = g_netplay->GetRemoteBuild(i);
+    if (!rb.received || !rb.lobby_rules) lobby_rules = false;
+  }
+  if (lobby_rules) {
+    const auto& x = lobby_plan->rules_x;
+    block[0xB] = x[0];   // item frequency, 0xFF none
+    for (int i = 0; i < 8; ++i) block[0x20 + i] = x[1 + i];   // the item mask (StartMeleeRules x20)
+    const float ratio = 0.1f * (float)x[9];
+    uint32_t bits = 0;
+    std::memcpy(&bits, &ratio, 4);
+    for (int i = 0; i < 4; ++i) block[0x30 + i] = (uint8_t)(bits >> (24 - 8 * i));   // damage ratio (x30)
+    static uint64_t logged = 0;
+    const uint64_t sig = (uint64_t)x[0] << 56 ^ (uint64_t)x[9] << 48 ^ (uint64_t)x[8];
+    if (logged != sig + 1) { logged = sig + 1; host::log("slippi: Friends lobby rules: items %s (frequency %d), damage ratio %.1f", x[0] == 0xFF ? "off" : "on", x[0] == 0xFF ? -1 : (int)x[0], ratio); }
+  } else {
   block[0xB] = 0xFF;
   uint64_t items = 0xF80000000F000000ull;
   if (g_recent_mm_result.items != 0) { items |= (uint64_t)g_recent_mm_result.items << 28; block[0xB] = 3; }
   for (int i = 0; i < 8; ++i) block[0x23 + i] = (uint8_t)(items >> (56 - 8 * i));
+  }
   // The block is final here. Both sides ready: hold "opponent ready" until every peer that sends a
   // setup hash has sent the same one; a different one refuses the match, before any frame runs.
   if (setup_built) {
     std::string why;
+    // The exchange moves here too, not only on character select frames: a match set up without the
+    // select on screen still settles instead of waiting out its 10 seconds.
+    controls_pump();
+    // Tap jump off and tilt stick (controls.h): the decision joins the inputs, so machines that decided
+    // differently wait for each other's next message and never start one match on two decisions.
+    setup_inputs = controls::fold_inputs(setup_inputs);
     const int gate = setup_hash_gate(bounded_remote_machine_count(), setup_inputs,
                                      setup_block_hash(block, lobby_plan ? lobby_plan->humans : bounded_remote_port_count() + 1u, rng_offset, alt_stage_mode,
                                                       setup_squad, setup_budget, setup_lobby), &why);
@@ -2412,9 +2696,30 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
       prepare_online_match_state(q);
       return;
     }
-    if (gate == 0) q[2] = 0;   // MSRB_REMOTE_READY: the game keeps waiting for the opponent
+    if (gate == 0) {
+      q[2] = 0;   // MSRB_REMOTE_READY: the game keeps waiting for the opponent
+    } else if (controls_expected() && !controls::settled()) {
+      // Tap jump off and tilt stick: an answer or an offer is still on its way. Locked-in players answer
+      // at once, so this is one round trip; a match never starts on a decision still changing.
+      if (!g_controls_wait_since) { g_controls_wait_since = time_ms(); host::log("controls: waiting for the agreement to arrive"); }
+      if (time_ms() - g_controls_wait_since < kControlsSettleMs) {
+        q[2] = 0;
+      } else {
+        host::log("controls: the agreement never arrived, match not started");
+        g_controls_wait_since = 0;
+        g_netplay->ForceDisconnect();
+        cleanup_connection();
+        g_forced_error = "Control options could not be agreed with your opponent. Match not started.";
+        prepare_online_match_state(q);
+        return;
+      }
+    } else {
+      g_controls_wait_since = 0;
+      controls_freeze(lobby_plan);   // every machine agreed: this match plays this decision
+    }
   } else if (g_setup_hash.have) {
     g_setup_hash = {};   // a new setup (a rematch, a changed pick) starts a new wait
+    g_controls_wait_since = 0;
   }
   append_u32(q, rng_offset);
   q.push_back((uint8_t)effective_delay());
@@ -2466,9 +2771,10 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
     if (logged != shown) { logged = shown; host::log("online: Both search, opponent shown as \"%s\"", shown.c_str()); }
   }
   q.insert(q.end(), opp_name.begin(), opp_name.end());
-  std::array<UserInfo, PLAYER_COUNT_MAX> identities;
-  for (const auto& player : players) if (player.port >= 1 && player.port <= PLAYER_COUNT_MAX) identities[player.port - 1] = player;
-  if (lobby_plan) for (int port = 0; port < lobby_plan->ports; ++port) identities[port].uid = lobby_plan->ids[port];
+  // Slippi's match state names four players (connect codes, then ids).
+  std::array<UserInfo, SLIPPI_PLAYER_MAX> identities;
+  for (const auto& player : players) if (player.port >= 1 && player.port <= SLIPPI_PLAYER_MAX) identities[player.port - 1] = player;
+  if (lobby_plan) for (int port = 0; port < lobby_plan->ports && port < SLIPPI_PLAYER_MAX; ++port) identities[port].uid = lobby_plan->ids[port];
   for (const auto& player : identities) { std::string c = convert_connect_code_for_game(player.connect_code); q.insert(q.end(), c.begin(), c.end()); }
   for (const auto& player : identities) { std::string uid = player.uid; uid.resize(29); q.insert(q.end(), uid.begin(), uid.end()); }
   std::string err = convert_string_for_game(!g_forced_error.empty() ? g_forced_error : g_matchmaking->GetErrorMessage(), 120);
@@ -2491,6 +2797,8 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
     append_u32(q, mmr);
   }
   for (int i = 0; i < 4; ++i) q.push_back((uint8_t)(i < (int)players.size() && players[i].is_bot));
+  // Triples: after Slippi's match state, 6 (the game's pads then cover six ports).
+  if (triples_match()) q.push_back((uint8_t)PLAYER_COUNT_MAX);
 }
 
 void prepare_online_status(std::vector<uint8_t>& q) {
@@ -2509,7 +2817,11 @@ void prepare_online_status(std::vector<uint8_t>& q) {
   const std::string yg_name = yougame::session() && yougame::launcher() ? yougame::identity().name : std::string();
   std::string name = convert_string_for_game(yg_name.empty() ? me.display_name : yg_name, 15);
   q.insert(q.end(), name.begin(), name.end());
-  std::string code = convert_connect_code_for_game(me.connect_code);
+  // And the YouGame code under it: a YouGame Friends search finds people by that code, and the select showed the
+  // Slippi account's code there, so players shared the wrong one (reports 11-29: "codes mismatched").
+  const auto yg = yougame::session() ? yougame::identity() : yougame::Identity{};
+  const std::string shown = yg.ok && !yg.code.empty() ? yg.code : me.connect_code;
+  std::string code = convert_connect_code_for_game(shown);
   q.insert(q.end(), code.begin(), code.end());
 }
 
@@ -2709,7 +3021,162 @@ void set_squad_standard_copy(squad_costume::Standard (*copy)(const std::string& 
 // a connection to one opponent is up and its build message came (or did not, within the wait), and
 // its messages move both ways; when the codes are agreed, this side's selection goes again with the
 // new lock.
+// Tap jump off and tilt stick (controls.h), every character select frame: the exchange starts once the
+// connection is up and every peer's build message came (or the wait for it ran out), and only when
+// the mode allows it and every peer announced it with a setup hash (the decision rides in the hash).
+void controls_pump() {
+  static const NetplayClient* started = nullptr;
+  const bool up = g_netplay && g_netplay->GetSlippiConnectStatus() == NetplayClient::ConnectStatus::CONNECTED;
+  if (!up) {
+    if (started) { controls::session_end(); started = nullptr; }
+    g_controls_match_running = false;
+    return;
+  }
+  if (g_controls_match_running) { g_controls_match_running = false; controls::match_ended(); }
+  if (started != g_netplay.get()) {
+    const uint64_t since = g_netplay->ConnectedAtMs();
+    const uint64_t now = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int remotes = bounded_remote_machine_count();   // the machines in the connection (RemoteCount() counts only those whose pads came)
+    bool all = remotes > 0, capable = true;
+    std::vector<controls::Player> others;
+    const auto info = g_matchmaking ? g_matchmaking->GetPlayerInfo() : std::vector<UserInfo>{};
+    for (int i = 0; i < remotes; ++i) {
+      const auto rb = g_netplay->GetRemoteBuild(i);
+      if (!rb.received) { all = false; continue; }
+      if (!rb.controls || !rb.setup_hash || rb.port > 3) { capable = false; continue; }
+      controls::Player player;
+      player.port = rb.port;
+      player.melee103 = rb.melee103;
+      for (const auto& u : info) {
+        if (u.port != rb.port + 1) continue;
+        player.key = !u.uid.empty() ? "id:" + u.uid : !u.connect_code.empty() ? "code:" + u.connect_code : std::string();
+        player.name = u.display_name;
+      }
+      if (player.name.empty()) player.name = g_matchmaking ? g_matchmaking->GetPlayerName((uint8_t)rb.port) : std::string();
+      others.push_back(std::move(player));
+    }
+    if (!all && (since == 0 || now - since < kBuildWaitMs)) return;   // a build message may still come
+    const bool yougame = controls_yougame();
+    // Players 5 and 6 take no control options yet: a match with one, on any machine, has no agreement.
+    if (g_netplay->LocalPlayerPort() > 3) capable = false;
+    if (all && capable && controls::advertise()) {
+      controls::session_begin(g_netplay->LocalPlayerPort(), others, (int)g_last_search.mode, yougame,
+                              g_local_selections.is_character_selected != 0);
+      if (!controls::session_active())
+        host::log("controls: no agreement in this match (mode %d, %s)", (int)g_last_search.mode,
+                  yougame ? "YouGame" : "not a YouGame match");
+    } else {
+      controls::session_end();
+      host::log("controls: no agreement in this match (%s)", !controls::advertise() ? "this game does not offer them"
+                                                            : !all ? "an opponent's build never came"
+                                                                   : "an opponent's game does not take them");
+    }
+    started = g_netplay.get();
+  }
+  std::vector<uint8_t> message;
+  while (g_netplay->PopControls(message)) controls::receive(message.data(), message.size());
+  controls::tick();
+  for (const auto& out : controls::take_outgoing()) g_netplay->SendControls(out);
+}
+
+// Chat (chat.h), every frame in any scene: the session it may talk to (who is in the match connection,
+// their names from this side's own connection, the teams), the lines that came in, and the ones to send.
+// A connection whose peers never said they take chat gives chat nobody to talk to.
+void chat_pump() {
+  static const NetplayClient* seen = nullptr;
+  static uint32_t serial = 0;
+  static int refresh = 0;
+  const bool up = g_netplay && g_netplay->GetSlippiConnectStatus() == NetplayClient::ConnectStatus::CONNECTED;
+  if (!up) {
+    if (seen) { chat::end_session(); seen = nullptr; }
+  } else {
+    const bool fresh = seen != g_netplay.get();
+    if (fresh) { seen = g_netplay.get(); ++serial; refresh = 0; }
+    if (refresh-- <= 0) {
+      refresh = 30;   // names and teams can come after the connection: twice a second
+      chat::Session cs;
+      cs.serial = serial;
+      cs.match = true;
+      const auto mode = g_last_search.mode;
+      cs.friendly = mode == Matchmaking::DIRECT || mode == Matchmaking::TEAMS || g_last_search.friends_lobby ||
+                    !g_last_search.friend_room.empty() || slippi::arena::in_room();
+      cs.teams = mode == Matchmaking::TEAMS || !g_last_search.friend_room.empty() || g_last_search.friends_lobby;
+      cs.local_port = g_netplay->LocalPlayerPort();
+      cs.main_socket = std::clamp(native_practice::snapshot().controller_port, 0, 3);
+      const MatchInfo mi = g_netplay->GetMatchInfo();
+      if (cs.teams && mi.local.is_character_selected) cs.local_team = mi.local.team_id;
+      if (mi.local.is_character_selected) cs.local_character = mi.local.character_id;
+      const auto code_key = [](std::string c) {
+        std::string k;
+        for (char ch : c) if (ch != ' ' && ch != '-') k += (char)std::toupper((unsigned char)ch);
+        return k;
+      };
+      const auto info = g_matchmaking ? g_matchmaking->GetPlayerInfo() : std::vector<UserInfo>{};
+      int partner = -1;
+      {
+        const auto lobby = yougame::friends_lobby();
+        const auto* plan = lobby.open && lobby.plan && lobby.plan->ok ? lobby.plan.get() : nullptr;
+        if (plan && plan->second_local_port >= 0 && plan->second_local_port < plan->ports && plan->port[plan->second_local_port].pro < 0)
+          partner = plan->second_local_port;
+      }
+      for (const auto& u : info) {
+        const int port = u.port - 1;
+        if (port < 0 || port >= 6) continue;
+        if (port == cs.local_port) { cs.local_name = u.display_name.empty() ? u.connect_code : u.display_name; continue; }
+        chat::Player p;
+        p.port = (uint8_t)port;
+        p.name = !u.display_name.empty() ? u.display_name : g_matchmaking->GetPlayerName((uint8_t)port);
+        if (p.name.empty()) p.name = u.connect_code;
+        p.key = !u.uid.empty() ? "id:" + u.uid : !u.connect_code.empty() ? "code:" + u.connect_code : std::string();
+        p.local = port == partner;
+        for (int i = 0; i < REMOTE_PLAYER_MAX; ++i)
+          if (mi.remote[i].player_idx == port && mi.remote[i].is_character_selected) {
+            if (cs.teams) p.team = mi.remote[i].team_id;
+            p.character = mi.remote[i].character_id;   // the fighter picked now: each line keeps the one it was sent with
+          }
+        // On the Blocklist (a Friends lobby can still seat them): their lines read "Blocked player".
+        if (!u.connect_code.empty())
+          for (const auto& b : config().blocked_codes)
+            if (!b.empty() && code_key(b) == code_key(u.connect_code)) p.blocked = true;
+        if (p.local && cs.teams) p.team = cs.local_team;
+        if (p.local) p.blocked = false;
+        cs.players.push_back(std::move(p));
+      }
+      if (cs.local_name.empty()) local_identity(nullptr, &cs.local_name);
+      const int machines = bounded_remote_machine_count();
+      for (int i = 0; i < machines; ++i) {
+        const auto rb = g_netplay->GetRemoteBuild(i);
+        for (auto& p : cs.players)
+          if (p.port == rb.port) p.takes_chat = rb.received && rb.chat;
+      }
+      chat::set_session(cs);
+    }
+    std::vector<uint8_t> message;
+    int machine = -1;
+    for (int n = 0; n < 16 && g_netplay->PopChat(message, &machine); ++n) chat::receive_match(machine, message.data(), message.size());
+  }
+  {
+    const auto scene = native_practice::snapshot();
+    chat::set_scene(scene.scene_major == 0x08 && scene.scene_minor == 0x02);   // an online match is on
+  }
+  // A Friends lobby or Doubles home with no match link: its room carries chat (the select, waiting, searching).
+  bool lobby_chat = false;
+  {
+    std::string my_name;
+    lobby_chat = !up && !slippi::arena::in_room() && yougame::lobby_chat_room(&my_name);
+    chat::set_lobby_room(lobby_chat, my_name);
+    for (const auto& l : yougame::lobby_chat_take())
+      if (lobby_chat) chat::receive_room(l.name, "yg:" + l.id, l.bytes.data(), l.bytes.size());
+  }
+  chat::test_tick();
+  for (auto& [via, bytes] : chat::take_outgoing()) {
+    if (via == chat::Via::Room) { if (lobby_chat) yougame::lobby_chat_send(bytes); else slippi::arena::send_chat(bytes); }
+    else if (up) g_netplay->SendChat(bytes);
+  }
+}
+
 void gecko_pump() {
+  controls_pump();
   static const NetplayClient* started = nullptr;
   const bool up = g_netplay && g_netplay->GetSlippiConnectStatus() == NetplayClient::ConnectStatus::CONNECTED;
   if (!up) {
@@ -2741,6 +3208,14 @@ std::array<std::string, 4> player_names_for_overlay() {
   if (g_user && g_local_player_index < 4 && names[g_local_player_index].empty())
     names[g_local_player_index] = g_user->GetUserInfo().display_name;
   return names;
+}
+// Each port's connect code from the matchmaking server's ticket (Slippi or YouGame), empty where none: what a
+// badge may trust. A direct peer session (no server ticket) names none.
+std::array<std::string, 4> player_codes_from_server() {
+  std::array<std::string, 4> codes{};
+  if (p2p_session_up() || !g_in_online_match || !g_matchmaking) return codes;
+  for (int i = 0; i < 4; ++i) codes[i] = g_matchmaking->GetPlayerCode((uint8_t)i);
+  return codes;
 }
 std::vector<int> remote_pings_ms() {
   std::vector<int> out;
@@ -2842,7 +3317,12 @@ bool warmup_possible(std::string* why) {
   if (!g_user || !g_matchmaking || !g_netplay) return no("Not connected");
   if (g_last_search.mode != Matchmaking::DIRECT && g_last_search.mode != Matchmaking::TEAMS)
     return no("Direct and Teams only");
-  if (yougame::session()) return no("Not between games of a set");
+  // Under YouGame, a room YouGame's server runs (the Friends lobby, Doubles) keeps its own start and ready
+  // steps: no warm-up there. Friends who met by connect code under the launcher (YouGame Friends without the
+  // app, an Arena room) are a plain Direct link, as on Slippi: warm-up works between their games (owner 11-27:
+  // "need to be able to warm up in between sets").
+  if (yougame::session() && (g_friends_lobby.armed || g_last_search.friends_lobby || g_last_search.mode == Matchmaking::TEAMS))
+    return no("Not between games of a set");
   if (!warmup_link_complete()) return no("Not connected");
   if (!in_online_menus()) return no("From the character select");
   // A lock-in is final on the wire (Slippi's selections only ever add one), so a player who has
@@ -2898,7 +3378,7 @@ WarmupLink warmup_link() {
   const MatchInfo mi = g_netplay->GetMatchInfo();
   // Remote i is the i-th port other than this player's, in port order (PlayerIdxFromPort).
   int remote = 0;
-  for (int port = 0; port < 4 && remote < n; ++port) {
+  for (int port = 0; port < PLAYER_COUNT_MAX && remote < n; ++port) {
     if (port == (int)g_local_player_index) continue;
     WarmupPeer& p = out.peer[remote];
     p.name = g_matchmaking->GetPlayerName((uint8_t)port);
@@ -2963,6 +3443,7 @@ std::atomic<bool> g_doubles_lobby_request{false};
 std::atomic<bool> g_doubles_lobby_ranked{false};   // the queue of the last Doubles row press (its slider)
 bool take_doubles_lobby_request() { return g_doubles_lobby_request.exchange(false); }
 bool doubles_lobby_ranked() { return g_doubles_lobby_ranked.load(); }
+void set_doubles_lobby_ranked(bool ranked) { g_doubles_lobby_ranked = ranked; }
 
 void arm_friends_lobby(const std::string& room) { arm_friends_lobby(room, yougame::lobby::Profile::Friends4); }
 void arm_friends_lobby(const std::string& room, yougame::lobby::Profile profile, bool ranked) {
@@ -3055,6 +3536,11 @@ void native_cleanup_match() {
 }
 
 GameFacts last_game_facts() { return g_game_facts; }
+bool match_port_teams(int out[6]) {
+  bool any = false;
+  for (int i = 0; i < 6; ++i) { out[i] = g_match_teams6[i]; any = any || out[i] >= 0; }
+  return any;
+}
 unsigned disconnected_ports() { return g_gone_ports; }
 
 bool native_ranked_next_game(uint8_t character, uint8_t color) {
@@ -3118,7 +3604,7 @@ bool arena_start_search(int mode, const std::string& code, bool locked, uint8_t 
 
 bool arena_start_yg_search(int mode, const std::vector<std::string>& fighters, const std::string& code, bool locked,
                            uint8_t character, uint8_t color, uint8_t team, bool ffa, std::string* error) {
-  if (fighters.size() < 2 || fighters.size() > 4) return false;
+  if (fighters.size() < 2 || fighters.size() > 6) return false;   // 5 and 6: the Lobby's Teams and free-for-all
   if (!yougame::session()) {
     if (error) *error = "The arena needs a YouGame sign-in";
     return false;
@@ -3151,12 +3637,19 @@ std::unique_ptr<Matchmaking> arena_matchmaking() {
 
 bool arena_pop_from_match(std::vector<uint8_t>& out) { return g_netplay && g_netplay->PopArena(out); }
 
-bool arena_lock_in(uint8_t character, uint8_t color, bool random_stage) {
+bool arena_lock_in(uint8_t character, uint8_t color, bool random_stage, int team) {
   if (!g_user || !g_matchmaking || !g_netplay) return false;
   if (g_last_search.mode != Matchmaking::DIRECT && g_last_search.mode != Matchmaking::TEAMS) return false;
   if (g_matchmaking->GetMatchmakeState() != Matchmaking::CONNECTION_SUCCESS || g_local_selections.is_character_selected) return false;
-  uint8_t selections[9] = {g_local_selections.team_id, character, color, 1, 0, 0, (uint8_t)(random_stage ? 3 : 0),
-                           (uint8_t)g_last_search.mode, 0};   // a random legal stage, or none yet
+  uint8_t selections[9] = {team >= 0 && team <= 2 ? (uint8_t)team : g_local_selections.team_id, character, color, 1, 0, 0,
+                           (uint8_t)(random_stage ? 3 : 0), (uint8_t)g_last_search.mode, 0};   // a random legal stage, or none yet
+  // Tests (hidden runs): MELEE_TEST_ARENA_STAGE=<id> locks in with that stage picked, as a person's stage select does.
+  static const int test_stage = [] { const char* v = host::test_env::getenv("MELEE_TEST_ARENA_STAGE"); return v && *v ? std::atoi(v) : -1; }();
+  if (test_stage >= 2 && test_stage <= 32) { selections[4] = 0; selections[5] = (uint8_t)test_stage; selections[6] = 1; }
+  // Tests: MELEE_TEST_ARENA_STAGE_ALT=<mode> picks that alt stage mode with it (1: frozen Pokemon Stadium), as the
+  // stage select's toggle does.
+  static const int test_alt = [] { const char* v = host::test_env::getenv("MELEE_TEST_ARENA_STAGE_ALT"); return v && *v ? std::atoi(v) : 0; }();
+  if (test_stage >= 2 && test_alt > 0) selections[8] = (uint8_t)test_alt;
   set_match_selections(selections);
   return true;
 }
@@ -3189,6 +3682,7 @@ void init() {
   std::error_code ec;
   std::filesystem::create_directories(g_config.user_dir, ec);
   g_direct_codes = std::make_unique<DirectCodes>(g_config.user_dir + "/direct-codes.json");
+  yougame::set_doubles_fallback_file(g_config.user_dir + "/doubles-fallback-off");
   g_teams_codes = std::make_unique<DirectCodes>(g_config.user_dir + "/teams-codes.json");
   g_local_selections.Reset();
   Savestate::force_init = true;
@@ -3459,6 +3953,13 @@ static bool lobby_command(const uint8_t* p, uint32_t n, std::vector<uint8_t>& q)
       host::log("friends lobby: a connection dropped before the match%s%s", lobby.closed ? "; the lobby closed" : "; back to the select",
                 lobby.note.empty() ? "" : (" (" + lobby.note + ")").c_str());
     }
+    if (op == MU_LOBBY_OP_READ && lobby.profile == lb::Profile::Doubles && !lobby.closed && yougame::take_doubles_fallback_close()) {
+      // The couch pair's fallback (yougame::take_doubles_fallback): the home closes; the main menu opens the Lobby.
+      ++lobby.note_seq;
+      lobby.note = "Finding a 2v2 in a public Lobby";
+      lobby.closed = true;
+      host::log("doubles: the home closes for the public 2v2 Lobby");
+    }
     bool failed = lobby.armed && g_matchmaking && g_matchmaking->GetMatchmakeState() == Matchmaking::ERROR_ENCOUNTERED;
     if (op == MU_LOBBY_OP_READ && failed && lobby.profile == lb::Profile::Doubles && !lobby.closed && yougame::lobby_parked()) {
       // The Doubles match room failed before its setup (a player never came, the queue closed, the setup
@@ -3470,6 +3971,16 @@ static bool lobby_command(const uint8_t* p, uint32_t n, std::vector<uint8_t>& q)
       failed = !start_lobby_search();
       if (failed) lobby.closed = true;
       host::log("doubles: the match fell through before it started%s", failed ? "; the home closed" : "; back to the home");
+    }
+    if (failed && lobby.profile == lb::Profile::Doubles && lobby.note.empty() && !g_forced_error.empty() && !yougame::lobby_parked()) {
+      // The home itself never opened (YouGame refused its ticket): the select says why on its red line, short
+      // enough to read there (about 30 letters); the whole reason is in the log. Before, it said "Waiting for
+      // players" for good while START only buzzed (a player's 1.0.34 log, 11-27).
+      ++lobby.note_seq;
+      lobby.note = g_forced_error.find("opens once YouGame lists") != std::string::npos ? "Not on YouGame yet. Try later"
+                   : g_forced_error.size() <= 30                                         ? g_forced_error
+                                                                                         : "Could not open Doubles";
+      host::log("doubles: the home did not open (%s)", g_forced_error.c_str());
     }
     const lb::Control::View cv = lobby.armed && lobby.control ? lobby.control->view() : lb::Control::View{};
     // A stale started view may survive cleanup until the search thread adopts the parked room.
@@ -3537,6 +4048,12 @@ static bool lobby_command(const uint8_t* p, uint32_t n, std::vector<uint8_t>& q)
         post([r](lb::Session& s) mutable { r.squad = s.state().rules.squad; s.set_rules(r); });
         break;
       }
+      case MU_LOBBY_OP_RULES_X: {
+        std::array<uint8_t, MU_LOBBY_RULES_X_SIZE> x{};
+        std::memcpy(x.data(), p + 1, x.size());
+        post([x](lb::Session& s) { s.set_rules_x(x); });
+        break;
+      }
       case MU_LOBBY_OP_SEAT: {
         const int seat = p[1], level = p[2];
         post([seat, level](lb::Session& s) { if (level) s.set_cpu(seat, level); else s.open_seat(seat); });
@@ -3573,10 +4090,11 @@ static bool lobby_command(const uint8_t* p, uint32_t n, std::vector<uint8_t>& q)
         lobby.inviting->store(true);
         lobby.invite_stop = std::make_shared<std::atomic<bool>>(false);
         const bool doubles = lobby.profile == lb::Profile::Doubles;   // the picker's invite names the Doubles home
-        std::thread([room, doubles, inviting = lobby.inviting, stop = lobby.invite_stop] {
+        const int seats = lobby.control->view().state.size;           // a six-seat room invites up to five
+        std::thread([room, doubles, seats, inviting = lobby.inviting, stop = lobby.invite_stop] {
           try {
             if (doubles) yougame::doubles_invite(room, [stop] { return stop->load(); });
-            else yougame::lobby_invite(room, [stop] { return stop->load(); });
+            else yougame::lobby_invite(room, [stop] { return stop->load(); }, seats);
           } catch (...) {}   // logged there
           inviting->store(false);
         }).detach();
@@ -3590,6 +4108,32 @@ static bool lobby_command(const uint8_t* p, uint32_t n, std::vector<uint8_t>& q)
   return true;
 }
 
+// Words for the game's own text (HSD_SisLib_803A67EC): it knows letters, digits, space and " ' , - . : only; any other
+// byte is read as the first of a two-byte character and takes the next one with it ("HERO#461" showed as "HERO61", a
+// line ending in "!" ran on into the next). Those become the font's full-width forms; anything else is left out.
+// At most `cap` bytes, never half a pair.
+// The select stays plain (owner 12-01: "plain like before the lobby systems, the YouGame connect code (same as the
+// launcher) and your YouGame name above it, searching for either works"): no lobby header, no player list. The room
+// that connects friends still runs underneath. True brings the Lobby's select back (the Rivals-style list).
+constexpr bool kLobbySelectUi = false;
+std::string sis_text(const std::string& in, size_t cap) {
+  static const struct { char c; const char* sjis; } kMap[] = {
+      {'#', "\x81\x94"}, {'!', "\x81\x49"}, {'?', "\x81\x48"}, {'(', "\x81\x69"}, {')', "\x81\x6A"}, {'/', "\x81\x5E"},
+      {'+', "\x81\x7B"}, {'&', "\x81\x95"}, {'_', "\x81\x51"}, {'@', "\x81\x97"}, {'%', "\x81\x93"}, {'*', "\x81\x96"},
+      {'[', "\x81\x6D"}, {']', "\x81\x6E"}, {'=', "\x81\x81"}, {'~', "\x81\x60"}, {';', "\x81\x47"}, {'<', "\x81\x83"},
+      {'>', "\x81\x84"}, {'$', "\x81\x90"}};
+  std::string out;
+  for (size_t i = 0; i < in.size(); ++i) {
+    const unsigned char c = (unsigned char)in[i];
+    std::string piece;
+    if (c >= 0x80 && i + 1 < in.size()) { piece = in.substr(i, 2); ++i; }   // already a two-byte character
+    else if (std::isalnum(c) || c == ' ' || c == '"' || c == '\'' || c == ',' || c == '-' || c == '.' || c == ':') piece.assign(1, (char)c);
+    else for (const auto& m : kMap) if (m.c == (char)c) { piece = m.sjis; break; }
+    if (out.size() + piece.size() > cap) break;
+    out += piece;
+  }
+  return out;
+}
 bool valid_command_payload(uint8_t cmd, const uint8_t* payload, uint32_t payload_len) {
   return command_payload_valid(cmd, payload, payload_len);
 }
@@ -3763,7 +4307,11 @@ bool handle_command(uint8_t cmd, const uint8_t* payload, uint32_t payload_len, s
     // (id local:<connection>:1), named by the shim (payload: the pro, 0xFF none). Rooms never knows it is a
     // model: the seat goes out as any Player 2's pad, so nothing else changes on any machine.
     case CMD_PROAI_SEAT: {
-      q.assign(5, 0);
+      // [5]: the controller this machine's couch player holds (an Arena room's, owner 11-28) when the setup gives them
+      // this machine's second port; [6]: that controller again when they play this machine's only port (its owner
+      // sits out), else 0xFF.
+      q.assign(7, 0);
+      q[5] = q[6] = 0xFF;
       const uint8_t friends_pro = payload_len >= 1 ? payload[0] : 0xFF;
       const auto lobby = yougame::friends_lobby();
       const auto* p = lobby.open && lobby.plan && lobby.plan->ok ? lobby.plan.get() : nullptr;
@@ -3783,6 +4331,18 @@ bool handle_command(uint8_t cmd, const uint8_t* payload, uint32_t payload_len, s
       q[3] = p && p->cpu_20xx ? 1 : 0;
       const int level = q[0] && in_setup && p->port[second].level >= 1 && p->port[second].level <= 9 ? p->port[second].level : 9;
       q[4] = (uint8_t)level;
+      {
+        const int pad = slippi::arena::couch_controller();
+        if (p && session_mode() >= 0 && pad >= 0 && pad < 4) {
+          if (in_setup && p->port[second].id.rfind("couch:", 0) == 0) {
+            q[5] = (uint8_t)pad;
+            how = "the room's couch player, this machine's second port";
+          } else if (p->local_port >= 0 && p->local_port < p->ports && p->port[p->local_port].id.rfind("couch:", 0) == 0) {
+            q[6] = (uint8_t)pad;
+            how = "the room's couch player on this machine's port";
+          }
+        }
+      }
       for (int slot = 0; slot < 4; ++slot) phillip_ai::set_slot_extra_delay(slot, -1);
       if (q[0]) phillip_ai::set_slot_extra_delay(q[1], (9 - level) * 5);
       host::log("slippi: Pro AI seat asked: setup %d, second local port %d, session %d, partner pro %d -> %s; 20XX CPUs %s, level %d",
@@ -3958,6 +4518,365 @@ bool handle_command(uint8_t cmd, const uint8_t* payload, uint32_t payload_len, s
       // 0x4A: only asks whether a Squad Strike search the player chose to keep is running (the online
       // menu then keeps the select's lineup for the way back; native_practice.cpp).
       if (payload_len == 1 && payload[0] == 0x4A) { q.assign(1, slippi::native_practice::keep_search_squad() ? 1 : 0); return true; }
+      // The Lobbies page (owner 11-29: lobbies first, on the menu's own plates; sourceport/game/shim/mu_lobby_page.inc).
+      // 0x60: the list. Reply: n (0-4), the party's have and size, then per lobby: seats have, seats size, kind
+      //   (0 a friend's, 1 public), 24 bytes of its name and 48 of its description line (ASCII, NUL padded).
+      // 0x61 row half: half (0 or 1) of row `row`'s label (menu_label_art: IA4 176x32, 2816 bytes a half); row 0xFF is
+      //   "Create a lobby". 0x62 row: that lobby is picked: the main menu opens the YouGame Friends select and its
+      //   Lobby goes there. 0x63: the page closed (the board closes).
+      // 0x64 row: the card beside the list (owner's pick R8): 24 bytes name, 32 mode line, 32 rules line, the seats
+      //   (n, then per seat: character 0-25 or 0xFF an open seat, 16 bytes name), then the party (n, then per member:
+      //   character or 0xFF, 16 bytes name). 0x65 character costume: that character's stock icon from the disc's HUD file
+      //   (24x24, GX RGBA8 tiles: 2304 bytes), empty when the disc has none.
+      // 0x61 row half margin (4 bytes): the label with its word set `margin` texels in from the left (the page's
+      //   style with the host's icon on the plate). 0x66: the friends beside the list: n, then per friend: character or
+      //   0xFF, 16 bytes name, 16 bytes status (Online, In a match, In a lobby, Searching).
+      // 0x69 row: that lobby's short code (lobby_code.h), 3 letters, empty when unknown; row 0xFF this player's own
+      //   lobby's (the room's host's in a room, else this player's own code's).
+      if (payload_len >= 1 && payload[0] >= 0x60 && payload[0] <= 0x6E) {
+        struct Row { std::string code, name, line, mode, rules; uint8_t have = 0, size = 0, kind = 1;
+                     std::vector<std::pair<uint8_t, std::string>> seats; };
+        static const char* const kCharacters[26] = {"Captain Falcon", "Donkey Kong", "Fox", "Mr. Game & Watch", "Kirby", "Bowser",
+            "Link", "Luigi", "Mario", "Marth", "Mewtwo", "Ness", "Peach", "Pikachu", "Ice Climbers", "Jigglypuff", "Samus", "Yoshi",
+            "Zelda", "Sheik", "Falco", "Young Link", "Dr. Mario", "Roy", "Pichu", "Ganondorf"};
+        const auto character_of = [](const std::string& name) -> uint8_t {
+          for (int i = 0; i < 26; ++i) if (name == kCharacters[i]) return (uint8_t)i;
+          return 0xFF;
+        };
+        // "Character=Name,Character=Name" (an empty character or "-": an open seat)
+        const auto people = [&](const std::string& list) {
+          std::vector<std::pair<uint8_t, std::string>> out;
+          for (size_t a = 0; a < list.size() && out.size() < 8;) {
+            const size_t b = std::min(list.find(',', a), list.size());
+            const std::string one = list.substr(a, b - a);
+            const size_t eq = one.find('=');
+            out.push_back({character_of(eq == std::string::npos ? std::string() : one.substr(0, eq)),
+                           eq == std::string::npos ? one : one.substr(eq + 1)});
+            a = b + 1;
+          }
+          return out;
+        };
+        static std::vector<Row> rows;
+        if (payload[0] == 0x60) {
+          // The page is YouGame's (its Friends row opened it): YouGame is the service picked, as a YouGame row's pick
+          // says, so the board of public lobbies can open (browse_public needs the YouGame session; v45-page test:
+          // without this the page never listed a real lobby).
+          if (!yougame::session()) yougame::set_launcher_session(true);
+          rows.clear();
+          if (const char* t = host::test_env::getenv("MELEE_TEST_LOBBY_LIST"); t && *t) {
+            // Tests: "name|line|have/size|kind|code[|mode|seats|rules];..." (kind f a friend's, p public; seats as people())
+            std::string all = t;
+            for (size_t at = 0; at < all.size() && rows.size() < 4;) {
+              const size_t end = std::min(all.find(';', at), all.size());
+              const std::string one = all.substr(at, end - at);
+              at = end + 1;
+              std::vector<std::string> f;
+              for (size_t a = 0; a <= one.size();) { const size_t b = std::min(one.find('|', a), one.size()); f.push_back(one.substr(a, b - a)); a = b + 1; }
+              if (f.size() < 5) continue;
+              Row r; r.name = f[0]; r.line = f[1];
+              r.have = (uint8_t)std::atoi(f[2].c_str()); r.size = (uint8_t)std::atoi(f[2].substr(f[2].find('/') + 1).c_str());
+              r.kind = f[3] == "f" ? 0 : 1; r.code = f[4];
+              if (f.size() > 5) r.mode = f[5];
+              if (f.size() > 6) r.seats = people(f[6]);
+              if (f.size() > 7) r.rules = f[7];
+              rows.push_back(r);
+            }
+          } else {
+            for (const auto& l : slippi::arena::browse_public()) {
+              if (rows.size() >= 4) break;
+              Row r; r.code = l.code; r.name = l.name + "'s lobby"; r.have = l.players; r.size = l.size; r.kind = 1;
+              const int need = (int)l.size - (int)l.players;
+              // No "/" (the menu's text has no slash): "2v2, needs 1" or "3v3, a team looking for a team".
+              r.line = std::string(l.want == 1 ? "2v2" : l.want == 2 ? "3v3" : "Free-for-all") +
+                       (need > 0 ? ", needs " + std::to_string(need) : ", a team looking for a team");
+              rows.push_back(r);
+            }
+          }
+          std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.kind < b.kind; });   // friends' first
+          q.clear();
+          q.push_back((uint8_t)rows.size());
+          q.push_back(1); q.push_back(4);   // the party: this player alone until the party is in (D)
+          for (const Row& r : rows) {
+            q.push_back(r.have); q.push_back(r.size); q.push_back(r.kind);
+            std::string n = r.name.substr(0, 23), l = r.line.substr(0, 47);
+            n.resize(24, '\0'); l.resize(48, '\0');
+            q.insert(q.end(), n.begin(), n.end());
+            q.insert(q.end(), l.begin(), l.end());
+          }
+          return true;
+        }
+        if (payload[0] == 0x61 && payload_len >= 3) {
+          const uint8_t row = payload[1], half = payload[2] ? 1 : 0;
+          const std::string text = row == 0xFF ? std::string("Create a lobby") : row < rows.size() ? rows[row].name : std::string();
+          const std::vector<uint8_t> art = menu_label_art::make(text, payload_len >= 4 ? payload[3] : 0);
+          q.clear();
+          if (art.size() == (size_t)menu_label_art::kBytes) q.assign(art.begin() + half * (menu_label_art::kBytes / 2), art.begin() + (half + 1) * (menu_label_art::kBytes / 2));
+          return true;
+        }
+        if (payload[0] == 0x62 && payload_len >= 2) {
+          q.clear();
+          if (payload[1] < rows.size() && !rows[payload[1]].code.empty()) {
+            host::log("online menu: Lobbies page: %s picked", rows[payload[1]].name.c_str());
+            slippi::arena::join_when_open(rows[payload[1]].code);
+            slippi::native_practice::open_friends_select();
+            q.assign(1, 1);
+          }
+          return true;
+        }
+        if (payload[0] == 0x63) { slippi::arena::browse_stop(); q.clear(); return true; }
+        // 0x6A: the party's "+" (owner 12-01): the YouGame Friends select by code opens, this player's lobby (the party)
+        //   open on their code; a friend who types it, or its short code, or this player's name, joins.
+        if (payload[0] == 0x6A) {
+          host::log("online menu: Lobbies page: the party's + opens the Friends select");
+          slippi::native_practice::open_friends_select();
+          q.assign(1, 1);
+          return true;
+        }
+        if (payload[0] == 0x69 && payload_len >= 2) {
+          q.clear();
+          std::string code;
+          if (payload[1] == 0xFF) {
+            const slippi::arena::View v = slippi::arena::view();
+            code = v.active && !v.room.members.empty() && !v.room.members.front().code.empty() ? v.room.members.front().code
+                                                                                              : yougame::identity().code;
+          } else if (payload[1] < rows.size()) {
+            code = rows[payload[1]].code;
+          }
+          if (const char* t = host::test_env::getenv("MELEE_TEST_LOBBY_OWN_CODE"); t && *t && payload[1] == 0xFF) code = t;
+          const std::string s3 = lobby_code::short_code(code);
+          q.assign(s3.begin(), s3.end());
+          static int told = 0;
+          if (told < 6) { ++told; host::log("online menu: Lobbies page: row %d's short code %s (%s)", (int)payload[1], s3.c_str(), code.c_str()); }
+          return true;
+        }
+        // 0x68: the room this player is in, for the select's own status block (owner's pick L1, 11-29): its header
+        // ("Grizzly's Lobby", 32 bytes), who fights now ("Grizzly vs Dillon", 48) and the room's own line for this
+        // player (what it is doing: watching, next, waiting; 64). Nothing out of a room.
+        // The native YouGame keyboard submits the complete entry before legacy B4.
+        // Keep B4's fixed 18-byte Slippi wire unchanged. Consume this text once, promptly.
+        if (payload[0] == 0x6E && payload_len >= 2 && payload_len <= 65) {
+          q.assign(1, 0);
+          if (!yougame::session()) return true;
+          std::string text((const char*)payload + 1, payload_len - 1);
+          text.erase(std::find(text.begin(), text.end(), '\0'), text.end());
+          if (!text.empty()) { g_direct_entry = {std::move(text), time_ms()}; q[0] = 1; }
+          return true;
+        }
+        // Plain Friends select: own identity and one bounded field per member. The
+        // game lays these out vertically; no comma-joined names can escape the panel.
+        if (payload[0] == 0x6D) {
+          // Names, then one team byte per row (0 none, 1 red, 2 blue, 3 green). Teams and
+          // Doubles colour a seated player from the ring: the first half red, the rest blue
+          // in Teams (2v2 or 3v3), and each pair's side in Doubles. Green is the third
+          // colour a player picks on the select.
+          q.assign(1 + 96 + 24 + 8 * 96 + 8, 0);
+          const auto v = slippi::arena::view();
+          if (kLobbySelectUi || !v.active || !v.lobby) return true;
+          const auto put_at = [&](size_t at, const std::string& words, size_t n) {
+            const auto text = sis_text(words, n - 1);
+            std::copy(text.begin(), text.end(), q.begin() + at);
+          };
+          put_at(1, yougame::identity().name, 96);
+          put_at(97, yougame::identity().code, 24);
+          const bool coloured = slippi::arena::teams(v.room) || slippi::arena::doubles(v.room);
+          for (const auto& member : v.room.members) {
+            if (!slippi::arena::is_player(member) || q[0] >= 8) continue;
+            put_at(121 + q[0] * 96, member.name.empty() ? "Player" : member.name, 96);
+            uint8_t team = 0;
+            if (coloured) {
+              const int slot = slippi::arena::ring_slot(v.room, member.id);
+              if (slot >= 0) {
+                const int side = slippi::arena::team_of_slot(v.room, slot);
+                if (side >= 0 && side <= 2) team = (uint8_t)(side + 1);
+              }
+            }
+            q[121 + 8 * 96 + q[0]] = team;
+            ++q[0];
+          }
+          return true;
+        }
+        if (payload[0] == 0x68) {
+          q.clear();
+          const slippi::arena::View v = slippi::arena::view();
+          if (!v.active || !v.lobby || v.room.members.empty()) return true;
+          const auto put = [&](const std::string& s, size_t n) { std::string w = sis_text(s, n - 1); w.resize(n, '\0'); q.insert(q.end(), w.begin(), w.end()); };
+          if (!kLobbySelectUi) {
+            // The plain select (owner 12-01: "make sure they actually pop up in the room with them"): nothing while this
+            // player is alone (Press START to enter code shows); with friends in, the header says YouGame Friends, who
+            // fights now, and one line naming everyone in the room.
+            if (slippi::arena::people(v.room) < 2) {
+              put("YouGame Friends", 32); put("", 48); put("", 64); return true;
+            }
+            std::string fight, all;
+            int fighters = 0;
+            for (int i = 0; i < slippi::arena::kRingMax; ++i) {
+              const slippi::arena::Member* m = slippi::arena::find(v.room, v.room.ring[i]);
+              if (!m) continue;
+              fight += (fighters++ ? (slippi::arena::ffa(v.room) ? ", " : " vs ") : "") + (m->name.empty() ? std::string("Player") : m->name);
+            }
+            for (const slippi::arena::Member& m : v.room.members)
+              if (slippi::arena::is_player(m)) all += (all.empty() ? "" : ", ") + (m.name.empty() ? std::string("Player") : m.name);
+            put("YouGame Friends", 32);
+            put(fighters >= 2 ? fight : std::string(), 48);
+            put("In your room", 64);
+            return true;
+          }
+          const slippi::arena::Member& host_member = v.room.members.front();   // the first in is the host
+          // The room's code beside its name (owner 12-01: "have visible lobby code"), the code friends type to join.
+          // This player's own code's short form (owner 12-01: the select said DZE, the Lobbies page GKP): a member joins with
+          // their connection code, not their YouGame code, and any member's YouGame code brings a friend here.
+          const std::string short3 = lobby_code::short_code(v.my_code.empty() ? yougame::identity().code : v.my_code);
+          (void) short3;   // owner 12-01: one code only, the YouGame code (the status line names it), no 3-letter code
+          put((host_member.name.empty() ? std::string("A") : host_member.name) + "'s Lobby", 32);
+          std::string fight;
+          int fighters = 0;
+          for (int i = 0; i < slippi::arena::kRingMax; ++i) {
+            const slippi::arena::Member* m = slippi::arena::find(v.room, v.room.ring[i]);
+            if (!m) continue;
+            fight += (fighters++ ? (slippi::arena::ffa(v.room) ? ", " : " vs ") : "") + (m->name.empty() ? std::string("Player") : m->name);
+          }
+          put(fighters >= 2 ? fight : std::string(), 48);
+          put(v.status, 64);
+          return true;
+        }
+        // 0x6B: the Lobby select's player list (owner 12-01, Rivals 2 style; mu_slippi_css.c draws it): 180 bytes.
+        //   [0] rows (up to 8), [1] flags: 1 hosting, 2 this player fights, 4 this player spectates, 8 this player is
+        //   locked in; [2..17] the name the host's "Play without" names (empty: not offered); [18..19] 0; then 8 rows
+        //   of 20: [0] 0 fighter, 1 in line, 2 spectating; [1] the fighter's port (1-6, 0 none); [2] locked in;
+        //   [3] this player; [4] character (Slippi's external id, 0xFF none); [5..19] the name.
+        if (payload[0] == 0x6B) {
+          q.assign(200, 0);   // [180..199] this player's YouGame code (what friends type), in the font's characters
+          const slippi::arena::View v = slippi::arena::view();
+          if (!kLobbySelectUi || !v.active || !v.lobby || v.room.members.empty()) return true;   // the Lobby only
+          namespace ar = slippi::arena;
+          const auto name_of = [](const ar::Member& m) { return m.name.empty() ? std::string("Player") : m.name; };
+          const bool ready_self = v.self < 16 && (v.ready & (1u << v.self));
+          const ar::Role me = ar::role(v.room, v.self);
+          q[1] = (uint8_t)((v.hosting ? 1 : 0) | (me == ar::Role::Fighter ? 2 : 0) | (me == ar::Role::Watching ? 4 : 0) | (ready_self ? 8 : 0));
+          std::vector<const ar::Member*> order;
+          for (int s = 0; s < ar::kRingMax; ++s) if (const ar::Member* m = ar::find(v.room, v.room.ring[s])) order.push_back(m);
+          for (uint8_t id : v.room.line) if (const ar::Member* m = ar::find(v.room, id)) order.push_back(m);
+          for (const ar::Member& m : v.room.members)
+            if (ar::is_player(m) && ar::role(v.room, m.id) == ar::Role::Watching) order.push_back(&m);
+          // "Play without": the host, between games, every other fighter ready and at least one person not.
+          std::string without;
+          int unready = 0, ready_n = 0;
+          for (int s = 0; s < ar::kRingMax; ++s) {
+            const ar::Member* m = ar::find(v.room, v.room.ring[s]);
+            if (!m || ar::is_bot(*m)) continue;
+            if (m->id < 16 && (v.ready & (1u << m->id))) ++ready_n; else { ++unready; if (without.empty()) without = name_of(*m); }
+          }
+          if (v.hosting && !v.room.in_game && unready >= 1 && ready_n >= 1 && ready_self)
+            { const std::string w = sis_text(without, 15); for (size_t i = 0; i < w.size(); ++i) q[2 + i] = (uint8_t)w[i]; }
+          int n = 0;
+          for (const ar::Member* m : order) {
+            if (n >= 8) break;
+            uint8_t* r = &q[20 + 20 * n];
+            const ar::Role role = ar::role(v.room, m->id);
+            const int slot = ar::ring_slot(v.room, m->id);
+            r[0] = role == ar::Role::Fighter ? 0 : role == ar::Role::InLine ? 1 : 2;
+            r[1] = (uint8_t)(slot >= 0 ? slot + 1 : 0);
+            r[2] = (uint8_t)(m->id < 16 && (v.ready & (1u << m->id)) ? 1 : 0);
+            r[3] = (uint8_t)(m->id == v.self ? 1 : 0);
+            r[4] = m->character;
+            const std::string nm = sis_text(name_of(*m), 14);
+            for (size_t i = 0; i < nm.size(); ++i) r[5 + i] = (uint8_t)nm[i];
+            ++n;
+          }
+          q[0] = (uint8_t)n;
+          { const std::string c = sis_text(yougame::identity().code, 19); for (size_t i = 0; i < c.size(); ++i) q[180 + i] = (uint8_t)c[i]; }
+          return true;
+        }
+        // 0x6C <1|2>: the Lobby select's presses: 1 the HMN tab (play / spectate), 2 the host's "Play without".
+        if (payload[0] == 0x6C && payload_len >= 2) {
+          q.assign(1, 1);
+          host::log("lobby select: %s", payload[1] == 1 ? "HMN tab pressed (play / spectate)" : "Play without pressed");
+          if (payload[1] == 1) slippi::arena::act(slippi::arena::Act::Spectate);
+          else if (payload[1] == 2) slippi::arena::act(slippi::arena::Act::PlayWithout);
+          return true;
+        }
+        // 0x67: the page's heading word (168x28 I4, menu_label_art::make_heading). Tests: MELEE_TEST_LP_HEADING.
+        if (payload[0] == 0x67) {
+          const char* w = host::test_env::getenv("MELEE_TEST_LP_HEADING");
+          q = menu_label_art::make_heading(w && *w ? std::string(w) : std::string("Play with friends"));
+          return true;
+        }
+        if (payload[0] == 0x64 && payload_len >= 2) {
+          q.clear();
+          static const Row none;   // 0xFF (no lobby): only the party (the page's party column)
+          if (payload[1] >= rows.size() && payload[1] != 0xFF) return true;
+          const Row& r = payload[1] < rows.size() ? rows[payload[1]] : none;
+          const auto put = [&](const std::string& s, size_t n) { std::string v = sis_text(s, n - 1); v.resize(n, '\0'); q.insert(q.end(), v.begin(), v.end()); };
+          put(r.name, 24);
+          put(r.mode.empty() ? r.line : r.mode, 32);
+          put(r.rules, 32);
+          std::vector<std::pair<uint8_t, std::string>> seats = r.seats;
+          while (seats.size() < r.size && seats.size() < 8) seats.push_back({0xFF, std::string()});
+          q.push_back((uint8_t)seats.size());
+          for (const auto& s : seats) { q.push_back(s.first); put(s.first == 0xFF && s.second.empty() ? std::string("Open seat") : s.second, 16); }
+          std::vector<std::pair<uint8_t, std::string>> party;
+          if (const char* t = host::test_env::getenv("MELEE_TEST_PARTY"); t && *t) party = people(t);
+          else if (const slippi::arena::View v = slippi::arena::view(); v.active && !v.room.members.empty()) {
+            // In a room: its people are the party (owner 11-30: the party's "+" invites friends into it).
+            for (const slippi::arena::Member& m : v.room.members)
+              party.push_back({m.character < 26 ? m.character : (uint8_t)0xFF, m.name.empty() ? std::string("Player") : m.name});
+          } else party.push_back({0xFF, yougame::identity().name.empty() ? std::string("You") : yougame::identity().name});
+          q.push_back((uint8_t)std::min<size_t>(party.size(), 8));   // a party of up to 8 (owner 11-29), as an Arena room
+          for (size_t i = 0; i < party.size() && i < 8; ++i) { q.push_back(party[i].first); put(party[i].second, 16); }
+          return true;
+        }
+        if (payload[0] == 0x66) {
+          q.clear();
+          std::vector<std::pair<uint8_t, std::string>> friends;
+          std::vector<std::string> status;
+          // Tests: MELEE_TEST_FRIENDS="Fox=Aizen=Online,Marth=ItsCrazy=In a match,..."
+          if (const char* t = host::test_env::getenv("MELEE_TEST_FRIENDS"); t && *t) {
+            std::string all = t;
+            for (size_t a = 0; a < all.size() && friends.size() < 8;) {
+              const size_t b = std::min(all.find(',', a), all.size());
+              const std::string one = all.substr(a, b - a);
+              const size_t e1 = one.find('='), e2 = e1 == std::string::npos ? e1 : one.find('=', e1 + 1);
+              if (e1 != std::string::npos) {
+                friends.push_back({character_of(one.substr(0, e1)), one.substr(e1 + 1, e2 == std::string::npos ? std::string::npos : e2 - e1 - 1)});
+                status.push_back(e2 == std::string::npos ? std::string("Online") : one.substr(e2 + 1));
+              }
+              a = b + 1;
+            }
+          }
+          const auto put = [&](const std::string& s, size_t n) { std::string v = sis_text(s, n - 1); v.resize(n, '\0'); q.insert(q.end(), v.begin(), v.end()); };
+          q.push_back((uint8_t)friends.size());
+          for (size_t i = 0; i < friends.size(); ++i) { q.push_back(friends[i].first); put(friends[i].second, 16); put(status[i], 16); }
+          return true;
+        }
+        if (payload[0] == 0x65 && payload_len >= 3) {
+          q.clear();
+          std::vector<uint8_t> rgba;
+          int w = 0, h = 0;
+          if (!host::cosmetics::standard_stock_icon(payload[1], payload[2], &rgba, &w, &h) || w != 24 || h != 24 ||
+              rgba.size() < 24u * 24u * 4u)
+            return true;
+          // GX RGBA8: 4x4 texel tiles, 64 bytes each: AR AR .. (16 texels) then GB GB ..
+          q.assign(24 * 24 * 4, 0);
+          for (int y = 0; y < 24; ++y)
+            for (int x = 0; x < 24; ++x) {
+              const uint8_t* px = &rgba[((size_t)y * 24 + x) * 4];
+              const size_t tile = (size_t)(y / 4) * 6 + x / 4, at = (size_t)(y % 4) * 4 + x % 4;
+              uint8_t* o = &q[tile * 64];
+              o[at * 2] = px[3]; o[at * 2 + 1] = px[0];
+              o[32 + at * 2] = px[1]; o[32 + at * 2 + 1] = px[2];
+            }
+          return true;
+        }
+      }
+      // 0x4B: the player's YouGame connect code in the game's encoding (10 bytes, as the status's Slippi code), for
+      // a YouGame character select's "Connect Code" line; empty outside a YouGame session (the Slippi code shows).
+      if (payload_len == 1 && payload[0] == 0x4B) {
+        const std::string mine = yougame::session() ? yougame::identity().code : std::string();
+        if (mine.empty()) { q.clear(); return true; }
+        const std::string code = convert_connect_code_for_game(mine);
+        q.assign(code.begin(), code.end());
+        return true;
+      }
       // 0x22: a YouGame row pressed while the launcher is not signed in to YouGame: the launcher's own Connect
       // (sign-in) window opens, or comes to the front (yougame::open_launcher_connect). Answers 1 when the launcher
       // was asked, 0 when there is no launcher to ask; the menu then waits on the row and goes on into it once the
@@ -4034,5 +4953,27 @@ bool handle_command(uint8_t cmd, const uint8_t* payload, uint32_t payload_len, s
     default: return false;
   }
 }
+
+namespace {
+// Together (the SHFFL plugin, host/mu_plugin.h) over the Direct / Friends connection: up while a peer whose
+// build takes it is connected, from the character select on. Game thread (where g_netplay lives).
+int media_link_up(uint8_t* self) {
+  const bool up = g_netplay && g_netplay->GetSlippiConnectStatus() == NetplayClient::ConnectStatus::CONNECTED &&
+                  g_netplay->AnyMediaPeer() && !arena::in_room();
+  if (up && self) *self = g_netplay->LocalPlayerPort();
+  return up ? 1 : 0;
+}
+void media_link_send(const uint8_t* data, size_t size) { if (g_netplay) g_netplay->SendMedia(data, size); }
+int media_link_name(uint8_t port, char* out, size_t cap) {
+  std::string name;
+  if (g_matchmaking)
+    for (const auto& p : g_matchmaking->GetPlayerInfo())
+      if (p.port >= 1 && (uint8_t)(p.port - 1) == port) { name = p.display_name.empty() ? p.connect_code : p.display_name; break; }
+  if (name.empty()) name = "P" + std::to_string(port + 1);
+  std::snprintf(out, cap, "%s", name.c_str());
+  return 1;
+}
+const bool g_media_link_registered = (mu_plugin::set_link(1, &media_link_up, &media_link_send, &media_link_name), true);
+}  // namespace
 
 }  // namespace slippi::online

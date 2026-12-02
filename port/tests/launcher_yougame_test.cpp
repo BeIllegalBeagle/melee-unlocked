@@ -177,6 +177,15 @@ int main(int argc, char** argv) {
       std::string escaped;
       for (char c : latest + numbered) { if (c == '"') escaped += '\\'; escaped += c; }
       CHECK(native_build_from_listing(escaped, "1.0.19", "windows") == w103);
+      // 11-27: "latest":null; the page names its current release as the game's version ("v1.0.34").
+      const std::string named = R"("latest":null,"nativeListing":false,{"version":"v1.0.34"})";
+      CHECK(native_build_from_listing(named + numbered, "1.0.34", "windows") == w103);
+      CHECK(native_build_from_listing(named + numbered, "1.0.34", "linux") == l103);
+      CHECK(native_build_from_listing(named + numbered, "1.0.33", "windows") == "");     // another release: no record
+      CHECK(native_build_from_listing(named + numbered, "1.0.3", "windows") == "");      // "v1.0.34" is not "v1.0.3"
+      std::string named_escaped;
+      for (char c : named + numbered) { if (c == '"') named_escaped += '\\'; named_escaped += c; }
+      CHECK(native_build_from_listing(named_escaped, "1.0.34", "windows") == w103);
     }
   }
   // The YouGame app's hello answer, read as the game reads it (launcher_yougame_app.h): signed in with a
@@ -233,11 +242,28 @@ int main(int argc, char** argv) {
     CHECK(parse_request("garbage\r\n\r\n", r) == -1);
   }
   Fake f;
-  // An older launcher may refuse best-effort match hints. Neither edge consumes a ticket.
+  // Match hints are taken (an open match ends "Searching ..." on the player list, searching_now). Neither edge
+  // consumes a ticket.
   for (bool open : {true, false, true, false}) {
     const json hint = call(f, post(json{{"type", "matchState"}, {"open", open}}.dump()));
-    CHECK(hint["ok"] == false && hint["code"] == "unsupported");
+    CHECK(hint["ok"] == true);
     CHECK(f.last_ticket.empty());
+  }
+  // A queue's ticket says what this player searches; a room's ticket does not.
+  call(f, post(json{{"type", "mpTicket"}, {"ranked", true}, {"players", 2}}.dump()));
+  CHECK(searching_now() == "Ranked");
+  call(f, post(json{{"type", "matchState"}, {"open", true}}.dump()));
+  CHECK(searching_now().empty());
+  call(f, post(json{{"type", "mpTicket"}, {"players", 4}, {"mode", "teams"}}.dump()));
+  CHECK(searching_now() == "Doubles");
+  call(f, post(json{{"type", "matchState"}, {"open", true}}.dump()));
+  call(f, post(json{{"type", "mpTicket"}, {"room", "abcdefabcdef"}}.dump()));
+  CHECK(searching_now().empty());
+  f.last_ticket.clear();   // the checks below start from no ticket, as before
+  // muResolve: no resolver answers an empty code, never an error.
+  {
+    const json r = call(f, post(json{{"type", "muResolve"}, {"text", "GKP"}}.dump()));
+    CHECK(r["ok"] == true && r["result"]["code"] == "");
   }
   // Refusals: wrong token, browser origin, another host name, wrong path.
   {
@@ -303,6 +329,10 @@ int main(int argc, char** argv) {
     CHECK(d["ok"] == true);
     const json sent2 = json::parse(f.last_ticket);
     CHECK(sent2["queue"] == "casual" && sent2["direct"] == "FRND#7" && sent2["after_match"] == "stay");
+      CHECK(call(f, post(R"({"type":"mpTicket","players":8,"mode":"mu-launcher","room":"m0abcdefghjk",
+          "public":true,"lobby":{"version":1,"minPlayers":2,"maxLocalPlayers":1,"compatibility":"mu-launcher-room-1"}})"))["ok"] == true);
+      const json public_room = json::parse(f.last_ticket);
+      CHECK(public_room["public"] == true && public_room["queue"] == "private" && public_room["players"] == 8);
     const json bad = call(f, post(R"({"type":"mpTicket","players":2,"mode":"singles","direct":"BAD#1"})"));
     CHECK(bad["ok"] == false && bad["code"] == "not_found" && bad["error"] == "No player has that code");
   }

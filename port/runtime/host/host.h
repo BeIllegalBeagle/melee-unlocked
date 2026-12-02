@@ -18,6 +18,12 @@ namespace host {
 
 struct Options {
   std::string iso;
+  // --open-mode: start on that YouGame mode's select (ranked, unranked, doubles, ranked-doubles, friends), as its
+  // online menu row opens it. Walter's "someone is searching" posts reach it through meleeunlocked://play/<mode>.
+  std::string open_mode;
+  // --open-char: the character a Ranked or Unranked --open-mode searches with at once (owner 12-01: the Play
+  // buttons must start searching, not stop on the select); -1 none, the select waits for a pick as before.
+  int open_char = -1;
   std::string state_trace;        // optional per-retrace CPU/RAM/ARAM verification CSV
   std::string state_digest;       // per-retrace gameplay state shared with the source build
   std::string log_file;           // console log copy (default melee_port.log in the working directory)
@@ -214,12 +220,18 @@ void set_replay_viewing(bool on);
 // Only a normal completed game with one known winner contributes to W/L history.
 // Also YouGame's word that an online game ended (yougame::game_ended): `lras` is the port a No
 // Contest names (-1 none), `placements` the Game End record's four placement bytes when known.
-void publish_lobby_result(int winner_index, int end_method, int lras = -1, const uint8_t* placements = nullptr);
+// placements: the Game End record's (4, or 6 from a Triples match's record).
+void publish_lobby_result(int winner_index, int end_method, int lras = -1, const uint8_t* placements = nullptr,
+                          int placement_count = 4);
 // Relaunch this executable with the same command line, then shut down the way request_exit does,
 // so the replay is finalised and the pipeline cache written before the new process takes over.
 // Used for settings a running device cannot adopt, the graphics backend being the one that
 // matters today.
-void request_restart();
+void request_restart(const std::string& extra_arguments = {});
+// The next request_restart leaves out `flag path` ("--mod-iso" or "--mod-gci") while `without` is true: a
+// disc or save the command line loaded that the player switched Off on the Mods page in this session, so the
+// restart applies the choice instead of loading it again (restart_args.h). Switching it On again keeps it.
+void restart_without(const std::string& flag, const std::filesystem::path& path, bool without);
 // Called right before this game starts its own replacement (request_restart, restart_after_device_loss,
 // restart_with_mod_looks), so values this process took out of its environment at start (the YouGame
 // launcher's bridge) are there again for the new process.
@@ -363,6 +375,9 @@ void mmio_write(uint32_t addr, uint32_t value, int bytes);
 // ---- input ----
 struct PadState { uint16_t button; int8_t stick_x, stick_y, sub_x, sub_y; uint8_t trig_l, trig_r, analog_a, analog_b; int8_t err; };
 void input_poll(PadState out[4]);
+// Triples: pads 5 and 6 as the last input_poll found them (the next connected controllers no port 1-4
+// is set to, or a script's p=5 / p=6); err nonzero when there is none.
+void input_poll_extra(PadState out[2]);
 // The controllers as they are right now, routed to the game's ports exactly as input_poll routes
 // them, with none of input_poll's side effects (no overlay snapshot, no settings chord, no script):
 // for the early-input sampler, which reads between the game's polls on its own thread.
@@ -418,6 +433,11 @@ std::vector<std::string> phob_setup_list();
 bool phob_setup_delete(const std::string& name);
 bool phob_setup_save(const std::string& name, const phob::Settings& s, bool with_calibration);
 bool phob_setup_load(const std::string& name, phob::Settings& s);
+// Copies of each port's settings (PhobGCC\Backups): one at every start and one before anything that replaces
+// them wholesale (a setup load, a reset, a calibration), the newest 20 per port. Restore puts back the newest
+// copy that differs from `s`; false when there is none.
+void phob_backup(int port);
+bool phob_backup_restore(int port, phob::Settings& s);
 // Measured incoming USB reports per second, shared by the four adapter sockets; zero if stale.
 double gcadapter_poll_rate_hz();
 // Why a plugged-in adapter cannot be read (another program has it, no driver), in words for the
@@ -442,6 +462,12 @@ extern std::atomic<bool> g_rumble_enabled;
 // focus, as they always have, and the keyboard is read then too. Off: every port reads neutral
 // until the game window has focus again, as in Dolphin with Background Input unticked.
 extern bool g_background_input;
+// A match found while the game is behind another window (owner 12-01): its taskbar button flashes, and with this on
+// (the default) the game comes to the front. Settings > Game, ini key match_to_front.
+extern bool g_match_to_front;
+// The arena's match viewer (slippi_arena.cpp), 0 when none: while its window is in front this game reads every
+// port neutral whatever Background input says, so presses meant for the viewer never reach it (GitHub #143).
+extern std::atomic<unsigned long> g_viewer_pid;
 // The game's language as chosen in the PC settings (Game tab): 0 leaves the game's own choice
 // (Options > Language, kept in its save), 1 Japanese, 2 English. It is answered wherever the game
 // asks for its saved language, so the save itself is never changed, and it takes effect as each
@@ -452,6 +478,11 @@ int game_language_override();
 // "20XX CPUs" (Game tab, both engines): CPUs play with the 20XX Hack Pack's AI, offline only. On the
 // Static Recomp hackpack_ai.cpp reads this at each match start (MELEE_TEST_20XX_AI=1 forces it on).
 extern std::atomic<bool> g_cpu_20xx;
+// P1's fighter on the character select (CSS id, -1 none), from the game's css-state line: Zelda (18) and Sheik (19)
+// bring the game's Zelda/Sheik switch beside the card, and the chat line steps above it (owner 11-30, Furby).
+extern std::atomic<int> g_css_p1_fighter;
+// Settings > Hide player names in replays (owner 11-30): a replay plays with no names or name tags.
+extern std::atomic<bool> g_replay_hide_names;
 // "Freeze Final Destination" (Game tab, both engines): Final Destination's background stays on its
 // first form. On the Static Recomp apply_freeze_final_destination() reads this once per frame.
 extern std::atomic<bool> g_freeze_fd;

@@ -1,6 +1,8 @@
 
 # Melee Unlocked 1.0
 
+<a href="https://recomplauncher.com/game/melee-unlocked"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 A native Windows and Linux build of Super Smash Bros. Melee (NTSC 1.02) with **Slippi and YouGame
 online play** and an **unlocked display frame rate.** It has two engines, and the launcher lets you pick.
 
@@ -299,7 +301,7 @@ and none of it runs online.
   save states on the D-pad (right saves, left loads), recording the CPU (down records, up plays it
   back), hitboxes and an input display.
 - **Search**: start an Unranked, Direct or Teams search and keep training; the match starts by itself
-  when one is found. Skip in Unranked turns down up to three connect codes.
+  when one is found. The Blocklist (in Settings, type Blocklist in the search box; or the Practice menu's Search page) turns down any connect codes you list, Slippi or YouGame, on both.
 - **Four looks**: PC settings (F1) > Overlays > Practice menu look.
 
 **Practice from replays** (Source Port): open a replay from the launcher's Replay Viewer. The

@@ -79,7 +79,8 @@ class DoublesRowOpensTheHome(unittest.TestCase):
         take = 'if (slippi::online::take_doubles_lobby_request()) {'
         self.assertEqual(self.practice.count('take_doubles_lobby_request()'), 1)
         self.assertIn(take, tick)
-        self.assertIn('current_major() != 1 || std::chrono::steady_clock::now() - doubles_pressed_at > std::chrono::seconds(3)', tick)
+        self.assertIn('current_major() != 1 || std::chrono::steady_clock::now() - doubles_pressed_at > std::chrono::seconds(10)', tick)
+        self.assertIn('doubles: the press was not taken', tick)   # a press nothing could take says why (11-28 reports)
         self.assertLess(tick.index(take), tick.index('if (yougame::console::console_active()) { doubles_pending = false; return; }'))
         self.assertLess(tick.index(take), tick.index('if (friends_lobby.held()) { doubles_pending = false; return; }'))
         # Without identity, the Doubles row says what the Friends row says.
@@ -102,7 +103,7 @@ class TwoDoors(unittest.TestCase):
     def test_mode_helpers(self):
         self.assertIn('return mu_f4.view_ok && (mu_f4.view.mode & MU_LOBBY_M_DOUBLES);', self.inc)
         self.assertIn('return mu_f4_doubles() && (mu_f4.view.mode & MU_LOBBY_M_SEARCHING);', self.inc)
-        self.assertIn('return mu_f4_doubles() ? MU_LOBBY_DOUBLES_SEATS : MU_LOBBY_SEATS;', self.inc)
+        self.assertIn('if (mu_f4_doubles()) return MU_LOBBY_DOUBLES_SEATS;', self.inc)
         self.assertIn('#define MU_LOBBY_DOUBLES_SEATS 2', read(WIRE))
 
     def test_doors_three_and_four_stay_shut(self):
@@ -118,7 +119,7 @@ class TwoDoors(unittest.TestCase):
         self.assertIn('if (s && i != mine && (v->flags & MU_LOBBY_F_KNOWN) && !doubles) {', texts)   # no labels
         # The runtime sends them as open, with no fighter (yougame_lobby_screen.h).
         screen = read('port/runtime/hle/yougame_lobby_screen.h')
-        self.assertIn('if (doubles && i >= kDoublesSeats) { d.hover_ch = d.pick_ch = MU_LOBBY_NONE; continue; }', screen)
+        self.assertIn('if ((doubles && i >= kDoublesSeats) || i >= seats) { d.hover_ch = d.pick_ch = MU_LOBBY_NONE; continue; }', screen)
 
     def test_partner_door_is_seat_zeros(self):
         # HOST in Doubles is seat 0 (yougame_lobby.h is_host); the switch and level slider ride on it.
@@ -182,12 +183,12 @@ class BCancels(unittest.TestCase):
         self.assertIn('lobby.cancel_held = (mine.button & PAD_BUTTON_B) != 0;', pads)
         # The B that cancelled stays off the select until it is let go (it never also unpicks).
         self.assertIn('lobby.cancel_mask = 1;', search)
-        rest = pads[pads.index('} else {', pads.index('MU_LOBBY_M_SEARCHING')):]
+        rest = pads[pads.index('} else {', pads.index('if (lobby.view_ok && (lobby.view.mode & MU_LOBBY_M_SEARCHING))')):]
         self.assertIn('if (!lobby.cancel_held) lobby.cancel_mask = 0;', rest)
         self.assertIn('if (lobby.cancel_mask) mine.button &= (u16) ~PAD_BUTTON_B;', rest)
         self.assertLess(rest.index('lobby.cancel_mask = 0;'), rest.index('mine.button &= (u16) ~PAD_BUTTON_B;'))
-        self.assertLess(rest.index('mine.button &= (u16) ~PAD_BUTTON_B;'), rest.index('status[seat] = mine;'))
-        self.assertLess(pads.index('MU_LOBBY_M_SEARCHING'), pads.index('status[seat] = mine;'))
+        self.assertLess(rest.index('mine.button &= (u16) ~PAD_BUTTON_B;'), rest.index('*pad = mine;'))
+        self.assertLess(pads.index('if (lobby.view_ok && (lobby.view.mode & MU_LOBBY_M_SEARCHING))'), pads.index('*pad = mine;'))
         wire = read(WIRE)
         self.assertIn('#define MU_LOBBY_OP_CANCEL 13', wire)
         self.assertIn('case MU_LOBBY_OP_PEEK: case MU_LOBBY_OP_CANCEL: case MU_LOBBY_OP_LOCAL_UNPICK: return 1;', wire)
@@ -542,7 +543,7 @@ class TwoDoorsOnTheLeft(unittest.TestCase):
         invite = body(self.inc, 'static void mu_f4_invite(int mine)')
         self.assertLess(invite.index('if (mu_f4_doubles()) return;'), invite.index('MU_LOBBY_OP_INVITE'))
         self.assertNotIn('opened no invite', self.inc)
-        self.assertIn('for (i = 0; why == NULL && i < MU_LOBBY_SEATS; ++i) {', invite)
+        self.assertIn('for (i = 0; why == NULL && i < mu_f4_doors_open(); ++i) {', invite)
 
 
 class TwoPortraitsHarness(unittest.TestCase):
@@ -842,9 +843,15 @@ int main(void)
           LINES("Character selected", 2, "Ranked is not open yet", 0, "Partner: invite a friend", 0), "Tab changes partner", "");
     check(&v, MU_LOBBY_HINT_UNRANKED_ONLY, 0, MU_LOBBY_WANT_INVITE, "",
           LINES("Character selected", 2, "Press START to invite", 1, "Partner: invite a friend", 0), "Tab changes partner", "");
-    /* Ranked is people only: steady while the partner seat is a CPU or a second controller. */
+    /* Ranked refuses a CPU. Guest 1 plays on this account's rank and can search. A Pro AI cannot. */
     check(&v, MU_LOBBY_HINT_RANKED_HUMANS, 0, MU_LOBBY_WANT_FIND, "",
-          LINES("Character selected", 2, "Ranked: no CPU or Player 2", 0, "Partner: find online", 0), "Tab changes partner", "");
+          LINES("Character selected", 2, "Ranked: no CPU", 0, "Partner: find online", 0), "Tab changes partner", "");
+    v.mode |= MU_LOBBY_M_RANKED; v.seats[1].kind = MU_LOBBY_KIND_LOCAL;
+    check(&v, MU_LOBBY_HINT_START_SEARCH, 0, MU_LOBBY_WANT_P2, "",
+          LINES("Character selected", 2, "Press START to search", 1, "Partner: Guest 1", 2), "Tab changes partner", "");
+    check(&v, MU_LOBBY_HINT_START_SEARCH, 0, MU_LOBBY_WANT_PROAI, "",
+          LINES("Character selected", 2, "Ranked: no CPU", 0, "Partner: Falco (Pro AI)", 2), "Tab changes partner", "");
+    v.mode &= ~MU_LOBBY_M_RANKED; v.seats[1].kind = MU_LOBBY_KIND_OPEN;
     /* Waiting for every game, a player reconnecting. */
     check(&v, MU_LOBBY_HINT_NOT_READY, 0, 0, "",
           LINES("Character selected", 2, "Waiting for players", 1, "Partner: find online", 0), "Tab changes partner", "");

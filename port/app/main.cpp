@@ -1,6 +1,7 @@
 ﻿// Native Melee port entry point.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #define NOMINMAX
+#include "controls.h"   // hidden test runs: the control options test switch
 #include "test_env.h"
 #include <functional>
 #include <windows.h>
@@ -36,6 +37,9 @@
 #include "slippi_online.h"
 #ifndef MELEE_NO_SLIPPI
 #include "slippi_arena.h"
+#include "render_dump.h"   // slp2mp4: --output-directory
+#include "native_practice.h"
+#include "yougame_friends.h"
 #endif
 #include "slippi_net.h"
 #include "jukebox.h"
@@ -1881,6 +1885,7 @@ static int melee_main(int argc, char** argv) {
   std::string sysgen_user_dir, sysgen_data_dir;
   std::string card_self_test_dir;
   std::string replay_arg;   // Source engine --replay
+  std::string render_dump_dir;   // slp2mp4: --output-directory
 #if defined(MELEE_SOURCE_PORT) && !defined(MELEE_NO_SLIPPI)
 #if MU_SQUAD
   // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
@@ -1902,9 +1907,10 @@ static int melee_main(int argc, char** argv) {
   bool automated = false, explicit_frame_mode = false, settings_window_only = false, load_settings = false;
   bool explicit_card_dir = false, explicit_replay_dir = false;
   unsigned long settings_standby = 0;   // the launcher's process id: start hidden, show when it asks
+  std::string launcher_room_invite;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
-    if (arg == "--hidden" || arg == "--headless") automated = true;
+    if (arg == "--hidden" || arg == "--headless") { automated = true; controls::set_test_run(true); }
     if (arg == "--settings-path" && i+1 < argc) gfx.settings_path = argv[++i];
     // Loading the settings logs, and the log file opens on its first line: without this the lines
     // before the full parse went to melee_port.log and so did the rest of the run.
@@ -1992,7 +1998,12 @@ static int melee_main(int argc, char** argv) {
     source_port::mods::set_auto_detect(true);
     // Opt-in, and only ever from a saved setting: an automated or headless run never gets here, so
     // it can never publish. With the setting off no thread is started and no pipe is opened.
-    if (gfx.discord_presence) { host::discord::configure(gfx.discord_app_id); host::discord::enable(true); }
+    // The launcher preloads Settings in a second copy of this executable. Only the
+    // process with the game window should advertise a game PID to Discord.
+    if (gfx.discord_presence && !settings_window_only) {
+      host::discord::configure(gfx.discord_app_id);
+      host::discord::enable(true);
+    }
     threaded = true;
   } else if (load_settings) {
     // Test runs of the settings themselves (tools/m3_option_runs.py): read --settings-path the way a
@@ -2036,6 +2047,73 @@ static int melee_main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     auto next = [&]() -> const char* { if (i + 1 >= argc) { usage(); std::exit(2); } return argv[++i]; };
+    if (a == "--open-mode") {
+      host::options.open_mode = next();
+      static const char* const known[] = {"ranked", "unranked", "doubles", "ranked-doubles", "friends"};
+      bool ok = false;
+      for (const char* k : known) ok |= host::options.open_mode == k;
+      if (!ok) host::options.open_mode.clear();
+      continue;
+    }
+    if (a == "--open-char") {
+      const int c = std::atoi(next());
+      host::options.open_char = c >= 0 && c <= 25 ? c : -1;
+      continue;
+    }
+    // The launcher's Join on a public lobby (the same board as the Lobbies page): YouGame Friends, then that host's
+    // lobby once this player's own is open (slippi::arena::join_when_open, as the Lobbies page's pick does).
+    if (a == "--join-lobby") {
+      const std::string code = next();
+      if (code.empty() || code.size() > 16 || code.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#") != std::string::npos) return 2;
+      host::options.open_mode = "friends";
+      slippi::arena::join_when_open(code);
+      continue;
+    }
+    if (a == "--invite-code") {   // the launcher's Challenge: YouGame Friends, this player's lobby, then that player invited
+      const std::string code = next();
+      if (code.empty() || code.size() > 16 || code.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#") != std::string::npos) return 2;
+      host::options.open_mode = "friends";
+      slippi::arena::invite_when_open(code);
+      continue;
+    }
+    if (a == "--public-lobby") {   // the launcher's Create room: YouGame Friends, this Lobby listed for 1 2v2, 2 3v3, 3 FFA
+      const int want = std::atoi(next());
+      if (want < 1 || want > 3) return 2;
+      host::options.open_mode = "friends";
+      slippi::arena::public_when_open(want);
+      continue;
+    }
+    if (a == "--launcher-room") {
+      launcher_room_invite = next();
+      if (launcher_room_invite.size() < 6 || launcher_room_invite.size() > 12 ||
+          launcher_room_invite.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789") != std::string::npos) return 2;
+      continue;
+    }
+#ifndef MELEE_NO_SLIPPI
+    if (a == "--launcher-arena") {
+      const std::string code = next();
+      const bool hosting = std::string(next()) == "host";
+      const std::string ready_file = next();
+      if (code.size() < 6 || code.size() > 12 ||
+          code.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789") != std::string::npos) return 2;
+#ifdef MELEE_SOURCE_PORT
+      source_port::set_resume_online();
+#endif
+      // No online-mode argument here: it presses that mode's menu row, which under the YouGame layout is
+      // Doubles, and the game left the menu for the Doubles home before the arena step could run (live
+      // room test 11-26). submit_launcher_arena sets online mode 2 itself as it opens the arena select.
+      slippi::arena::set_launcher_room(code, hosting, ready_file == "-" ? std::string() : ready_file);
+      slippi::native_practice::submit_launcher_arena();
+      continue;
+    }
+#endif
+    if (a == "--room-melee103") {
+      const bool enabled = std::string(next()) == "on";
+      auto settings = controls::settings();
+      settings.melee103 = enabled;
+      controls::set_settings(settings);
+      continue;
+    }
     if (host::gameplay::vanilla_only() && host::gameplay::conflicts_with_vanilla(a)) {
       std::fprintf(stderr, "--vanilla-only cannot be combined with %s; launch the mod listing without --vanilla-only\n", a.c_str());
       return 2;
@@ -2060,7 +2138,7 @@ static int melee_main(int argc, char** argv) {
     // Two chains, not one: MSVC stops at about 128 nested blocks (C1061, "blocks nested too deeply"),
     // and every else-if arm is one more level. An option the first chain knows ends this iteration.
     bool known = true;
-    if (a == "--iso" || a == "-e") o.iso = next();   // -e: Dolphin's name for it (slp2mp4 and Slippi tools)
+    if (a == "--iso" || a == "-e" || a == "--exec") o.iso = next();   // -e: Dolphin's name for it (slp2mp4 and Slippi tools)
     else if (a == "--mod-base-iso") o.mod_base_iso = next();   // Static Recomp: --iso is a mod disc, this is the vanilla one
     else if (a == "--look-iso") o.look_iso = next();           // the standard game with this mod disc's looks
     else if (a == "--ram-translator") ram_translator = true;
@@ -2183,7 +2261,13 @@ static int melee_main(int argc, char** argv) {
     else if (a == "--log-file") o.log_file = next();
 #ifdef MELEE_SOURCE_PORT
     // the native game plays this .slp (loaded after the flags); -i is Dolphin's form, a communication file naming it
-    else if (a == "--replay" || a == "-i") replay_arg = playable_replay(a == "-i" ? comm_file_replay(next()) : std::string(next()));
+    else if (a == "--replay" || a == "-i" || a == "--slippi-input") replay_arg = playable_replay(a != "--replay" ? comm_file_replay(next()) : std::string(next()));
+    // slp2mp4 (GitHub #119) starts Slippi Dolphin with these: the dump folder, the frame lines on stdout, and three
+    // that mean nothing here (Dolphin's video backend, its seek bar, its user folder).
+    else if (a == "--output-directory") render_dump_dir = next();
+    else if (a == "--cout") render_dump::g_cout = true;
+    else if (a == "--video_backend" || a == "--user") (void)next();
+    else if (a == "--hide-seekbar") {}
 #else
     else if (a == "--replay") slippi::playback::set_replay(playable_replay(next()));   // playback build: play this .slp
 #endif
@@ -2247,8 +2331,8 @@ static int melee_main(int argc, char** argv) {
           at = comma + 1;
         }
       }
-      ok = ok && lp.local_port > 0 && !lp.remotes.empty() && lp.remotes.size() <= 3 && lp.local_index >= 0 && lp.local_index <= (int)lp.remotes.size();
-      if (!ok) { std::fprintf(stderr, "--local-peer idx:port:ip:port[,ip:port[,ip:port]] (2-4 players, idx < players)\n"); return 2; }
+      ok = ok && lp.local_port > 0 && !lp.remotes.empty() && lp.remotes.size() <= (size_t)slippi::REMOTE_PLAYER_MAX && lp.local_index >= 0 && lp.local_index <= (int)lp.remotes.size();
+      if (!ok) { std::fprintf(stderr, "--local-peer idx:port:ip:port[,ip:port...] (2-6 players, idx < players)\n"); return 2; }
       lp.enabled = true; }
     else if (a == "--test-stage") {
       auto& lp = slippi::Matchmaking::local_peer;
@@ -2327,7 +2411,7 @@ static int melee_main(int argc, char** argv) {
     else if (a == "--lcancel-indicator") lcancel::set_indicator(true);
     else if (a == "--lcancel-log") lcancel::set_log_path(next());
     // -b: Dolphin's "exit when the replay ends", which a replay here always does (h_replay_finished).
-    else if (a == "--load-settings" || a == "--lag-test" || a == "-b") {}   // handled before this loop
+    else if (a == "--load-settings" || a == "--lag-test" || a == "-b" || a == "--batch") {}   // handled before this loop
     else if (a == "--music-volume") slippi::jukebox::set_user_volume(std::atoi(next()));   // the Music slider, for scripted runs
     else if (a == "--profile-render") { g_profile = true; g_profiler.render_thread = true; }
     // Recognised in the pre-scan above; listed here so it is not rejected as unknown.
@@ -2625,6 +2709,15 @@ static int melee_main(int argc, char** argv) {
   if (yougame::embedded()) gfx.exclusive_fullscreen = false;
 #endif
   std::unique_ptr<gx::Backend> backend;
+  // slp2mp4: the replay as framedump0.avi and dspdump.wav in its folder, a frame saved for every one shown at 60.
+  if (!render_dump_dir.empty()) {
+    gfx.capture_path = (std::filesystem::u8path(render_dump_dir) / "fd").u8string();
+    gfx.capture_every = 1;
+    gfx.fps_cap = 60;
+    o.audio_dump = (std::filesystem::u8path(render_dump_dir) / "dspdump.wav").u8string();
+    render_dump::start(render_dump_dir);
+    std::atexit([] { render_dump::finish(); });
+  }
   bool window_made = false;
   auto make_window = [&] {
     window_made = true;
@@ -2634,6 +2727,10 @@ static int melee_main(int argc, char** argv) {
     if (!headless) {
       prepare_render_backend(gfx);
     }
+    // A visible game window opens where it was last closed (window.h window_remember_place).
+    // Tests only (MELEE_TEST_WINDOW_PLACE=1): a hidden run's window does it too, so a hidden test can check it.
+    if (!headless && (!hidden || host::test_env::getenv("MELEE_TEST_WINDOW_PLACE")))
+      host::window_remember_place(gfx.settings_path);
     if (!headless && threaded) {
       backend = gx::create_threaded_backend(gfx, !hidden);
     } else if (!headless) {
@@ -2696,6 +2793,43 @@ static int melee_main(int argc, char** argv) {
 #endif
   }
 #ifdef MELEE_SOURCE_PORT
+  // YouGame can launch an accepted friend invite directly into a launcher room.
+  // Resolve its build before loading a saved mod profile or the game library.
+#ifndef MELEE_NO_SLIPPI
+  if (yougame::active() || !launcher_room_invite.empty()) {
+    yougame::console::responsive_wait([] { return yougame::wait_identity(10000); }, [] { host::window_pump(); });
+    if (launcher_room_invite.empty()) launcher_room_invite=yougame::friends::events.take_launcher_join();
+    if (!launcher_room_invite.empty()) {
+      screen_label::show("Joining room. Waiting for the host to start...",600.0);
+      int variant=0;
+      std::string arena,error,disc;
+      const bool joined=yougame::console::responsive_wait([&] {
+        return yougame::launcher_room_plan(launcher_room_invite,[&](int selected) -> std::string {
+          if (selected!=1 && selected!=2) return {};
+          source_port::mods::ScanOptions scan;
+          scan.base_iso=std::filesystem::u8path(o.iso); scan.source_port=true;
+          std::map<std::string,int> choices;
+          const auto found=source_port::mods::scan(scan,&choices);
+          const std::string id=selected==1 ? "akaneia" : "ace";
+          for (const auto& item:found.items)
+            if (item.can_enable && item.catalog_id.find(id)!=std::string::npos) {
+              disc=item.path.u8string(); return {};
+            }
+          return "Install "+std::string(selected==1 ? "Akaneia" : "ACE")+" in Mods before joining this room.";
+        },variant,arena,error);
+      }, [] { host::window_pump(); });
+      if (!joined) { host::log("launcher room: %s",error.c_str()); yougame::launcher_room_close(); host::end_process(2); }
+      source_port::mods::set_auto_detect(false);
+      gfx.mod_profile.clear();
+      if (!disc.empty()) source_port::set_mod_iso(disc.c_str());
+      auto settings=controls::settings(); settings.melee103=variant==3; controls::set_settings(settings);
+      yougame::set_launcher_session(true);
+      slippi::arena::set_launcher_room(arena,false,{});
+      slippi::native_practice::submit_launcher_arena();
+      screen_label::show("Room started",2.0);
+    }
+  }
+#endif
   // The profile picked in the settings panel, unless the command line gave its own mod layers. A
   // profile that no longer loads starts the retail game rather than refusing to start.
   if (gx::RenderOptions::mod_features_available() && !source_port::has_mod_layers() && !gfx.mod_profile.empty()) {
@@ -2867,7 +3001,7 @@ static int melee_main(int argc, char** argv) {
   // Both engines: the Source Port starts its game in the branch just below.
   if (!explicit_replay_dir) apply_launcher_replay_choice(o.replay_dir);
   // Not while watching a replay (a short session of its own) or on a run that records nothing.
-  if (std::none_of(argv + 1, argv + argc, [](const char* v) { return std::strcmp(v, "--replay") == 0 || std::strcmp(v, "-i") == 0; }))
+  if (std::none_of(argv + 1, argv + argc, [](const char* v) { return std::strcmp(v, "--replay") == 0 || std::strcmp(v, "-i") == 0 || std::strcmp(v, "--slippi-input") == 0; }))
     compress_earlier_replays(o.replay_dir);
 #ifdef _WIN32
   g_crash_settings_path = gfx.settings_path;
@@ -2885,6 +3019,9 @@ static int melee_main(int argc, char** argv) {
     const auto caches = ::gx::cache_store::request_flush_all("exit");
     // Join the console link service before tearing down the host/bridge.
     yougame::console::console_engine().end("window closed");
+#ifndef MELEE_NO_SLIPPI
+    yougame::launcher_room_close();
+#endif
     yougame::console::wait_friends_retired(2000);   // a Leave just before quitting still leaves the room
     ::gx::cache_store::wait_flush_all(caches, caches_due);   // what is left of the 3 s
     host::report_sim_work();

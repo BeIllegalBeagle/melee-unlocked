@@ -1,6 +1,17 @@
 // Win32 window, message pump, keyboard + XInput controller mapping to GameCube pads.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #define NOMINMAX
+#include "mu_plugin.h"
+#ifndef _WIN32   // the media keys the SHFFL plugin takes, by their Windows numbers on every system
+#ifndef VK_MEDIA_NEXT_TRACK
+#define VK_VOLUME_DOWN 0xAE
+#define VK_VOLUME_UP 0xAF
+#define VK_MEDIA_NEXT_TRACK 0xB0
+#define VK_MEDIA_PREV_TRACK 0xB1
+#define VK_MEDIA_STOP 0xB2
+#define VK_MEDIA_PLAY_PAUSE 0xB3
+#endif
+#endif
 #include "test_env.h"
 #ifdef YOUGAME_AGENT_TEST_HOOK
 #include "yougame_agent_paths.h"
@@ -10,6 +21,7 @@
 #include <xinput.h>
 #include <hidsdi.h>
 #include <cstdio>
+#include <filesystem>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -49,6 +61,7 @@
 #include "cursor_idle.h"   // window_sdl.inl (Linux) hides the pointer after a rest
 #include "walter_egg.h"
 #include "replay_control.h"
+#include "chat.h"   // chat: the keys and controllers it takes while a line is open
 #include "input_bindings.h"
 #include "keyboard_ui_navigation.h"
 #include "controller_relay.h"
@@ -126,6 +139,15 @@ int g_ui_start_waited[4]{};   // settings_shortcut::hold_lone_start, per port
 int g_ui_agent_step = -1;   // protected by g_ui_pad_mutex, alongside the snapshot it identifies
 #endif
 bool g_ui_practice_chord_held[4]{};
+// A plugin's panel (mu_plugin.h, SHFFL): F3 or Start + D-pad Right + Z, only while the plugin is loaded.
+std::atomic<bool> g_media_toggle{false};
+bool g_ui_media_chord_held[4]{};
+// SHFFL tracks on the controller (owner 11-29: "I just want it to be dpad left and right"): D-pad Left / Right in a
+// match skip back / ahead. Matches only (VS 02/02, online 08/02): menus, Training and replays use the D-pad themselves,
+// and Melee's matches ignore Left and Right. Not with Start or Z held (Start + D-pad Right + Z opens the panel).
+std::atomic<unsigned> g_media_pad_key{0};
+uint16_t g_media_pad_prev[4]{};
+constexpr uint16_t kMediaChord = 0x1000u | 0x0002u | 0x0010u;   // Start + D-pad Right + Z
 #ifdef _WIN32
 void raw_input(HRAWINPUT raw);
 // Caller holds g_keys_mutex. Only the window thread updates the chord machines.
@@ -221,8 +243,15 @@ constexpr ULONGLONG kPointerRestMs = 2500;
 ULONGLONG g_pointer_moved = 0;      // tick of the last real mouse movement over the window
 LPARAM g_pointer_at = -1;           // where it was then (client coordinates as WM_MOUSEMOVE packs them)
 bool g_pointer_rested = false;      // hidden by the rest rule, until the next movement
+// The game window's last place: window-place.ini beside the settings file (window_remember_place), "" none.
+std::string g_place_file;
 
 #ifdef _WIN32
+// The visible game window opens where it was left (a player's report 11-27: borderless full screen always
+// opened on the first monitor, never the second the player plays on). place_save writes it as the window closes.
+bool g_place_window = false;   // this window is the visible game window
+RECT g_normal_rect{};          // its windowed rectangle from before borderless full screen (screen pixels)
+void place_save();
 // The renderer's startup runs on a worker while the window's own thread keeps answering its messages
 // (window_responsive). Meanwhile that thread runs none of the renderer's callbacks (the worker is still
 // installing them) and the progress panel's steps are queued to it (loading_show).
@@ -385,6 +414,53 @@ void pip_apply(HWND h, int mode, bool mute, bool no_focus) {
   audio_set_page_volume(mode && mute ? 0 : 100);
 }
 
+// Chat (hle/chat.h): Y or Enter opens a line to everyone, U one to the team, and while a line is open
+// every key is chat's (typing, Enter sends, Esc closes, Tab switches All / Team, Ctrl+V pastes, Ctrl+E the
+// emoji and fighter icons, Ctrl+M the mute list), never the game's. A key bound to a keyboard-fed fighter
+// opens nothing in a live match (it stays the fighter's). Shift+Enter stays YouGame's own overlay.
+static bool chat_window_key(HWND h, UINT m, WPARAM w, LPARAM l) {
+  (void)l;
+  if (m == WM_KEYDOWN) {
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0, ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0,
+               alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    if (shift && w == VK_RETURN && !chat::keyboard_open()) return false;
+    bool bound = false;
+    if (g_keyboard_port_mask.load(std::memory_order_relaxed))
+      for (size_t i = 0; i < (size_t)BindAction::Count; ++i) if (g_key_bindings.vk[i] == (int)w) bound = true;
+    if (chat::keyboard_open() && ctrl && w == 'V') {
+      if (OpenClipboard(h)) {
+        if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+          if (const wchar_t* text = (const wchar_t*)GlobalLock(data)) {
+            const int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+            std::string utf8(n > 0 ? (size_t)n : 0, '\0');
+            if (n > 0) WideCharToMultiByte(CP_UTF8, 0, text, -1, utf8.data(), n, nullptr, nullptr);
+            if (!utf8.empty() && utf8.back() == '\0') utf8.pop_back();
+            if (utf8.size() > 4096) utf8.resize(4096);
+            chat::paste(utf8);
+            GlobalUnlock(data);
+          }
+        }
+        CloseClipboard();
+      }
+      return true;
+    }
+    return chat::key_down((int)w, shift, ctrl, alt, bound);
+  }
+  if (m == WM_CHAR) {
+    static wchar_t high = 0;
+    const wchar_t c = (wchar_t)w;
+    if (c >= 0xD800 && c <= 0xDBFF) { high = c; return chat::keyboard_open(); }
+    uint32_t cp = c;
+    if (c >= 0xDC00 && c <= 0xDFFF) {
+      if (!high) return chat::keyboard_open();
+      cp = 0x10000u + (((uint32_t)high - 0xD800u) << 10) + ((uint32_t)c - 0xDC00u);
+    }
+    high = 0;
+    return chat::char_in(cp);
+  }
+  return false;
+}
+
 LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   // wParam +8: the other window's answer (the mode it took); else a request, answered to the window
   // in lParam once it is done (so that window moves this one only after it saved where it was).
@@ -396,7 +472,7 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     if (w & 8) { g_pip_answer.store((int)(w & 3)); return 0; }
     if (w & 32) { g_spectate_choice.store((int)((w >> 8) & 3)); return 0; }   // the match window chose a view
-    if (w & 8192) { g_spectate_action.store((int)((w >> 8) & 3)); return 0; }   // a button on the match window
+    if (w & 8192) { g_spectate_action.store((int)((w >> 8) & 7)); return 0; }   // a button on the match window
     if (w & 64) {   // the game that opened us set one
       options.spectate_view = (int)((w >> 8) & 3);
       log("spectate: view %d set by the room's game", options.spectate_view);
@@ -481,6 +557,7 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   // Esc with the game's YouGame box on screen is its Back, the same as Shift+Tab, taken here before
   // the embedded route, the Esc menu, ImGui and the game's bindings. It used to go through the next
   // drawn frame's shared Esc check (pc_settings.cpp), and on Windows Esc left the box up.
+  if ((m == WM_KEYDOWN || m == WM_CHAR) && !g_pip && chat_window_key(h, m, w, l)) return 0;
   if (w == VK_ESCAPE && (m == WM_KEYDOWN || m == WM_KEYUP || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP) &&
       g_box_escape.key(m == WM_KEYDOWN || m == WM_SYSKEYDOWN, (l & (1LL << 30)) != 0,
                        [] { return yougame::sign_in_escape(); })) {
@@ -539,7 +616,7 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   if (!g_startup_busy.load())
     if (g_on_message && g_on_message(h, m, w, l)) return 1;
   switch (m) {
-    case WM_CLOSE: g_closed = true; request_user_exit(); return 0;
+    case WM_CLOSE: place_save(); g_closed = true; request_user_exit(); return 0;
     case WM_APP + 7:   // kCursorRefresh, see window_input_capture
       if (window_focused(h)) SetCursor(w ? LoadCursor(nullptr, IDC_ARROW) : nullptr);
       return 0;
@@ -636,6 +713,13 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == VK_F11 && !(l & (1 << 30))) g_legacy_settings_toggle.store(true);
         if (w == VK_ESCAPE && !(l & (1 << 30))) g_escape_press.store(true);   // the in-game menu, same rules as F1
       }
+      // F3: the plugin's panel (Ctrl+F3 stays the Lab view's); media keys to the plugin's player. Nothing without one.
+      if (!(l & (1 << 30)) && (w == VK_F3 || w == VK_MEDIA_PLAY_PAUSE || w == VK_MEDIA_NEXT_TRACK || w == VK_MEDIA_PREV_TRACK || w == VK_MEDIA_STOP)) {
+        if (const MuPlugin* plugin = mu_plugin::media()) {
+          if (w == VK_F3) { if (!(GetKeyState(VK_CONTROL) & 0x8000)) g_media_toggle.store(true); }
+          else plugin->media_key((unsigned)w);
+        }
+      }
       if (!(l & (1 << 30))) {   // F6 looked wrong, F7 input wrong, F8 plain, F9 sounded wrong
         if (w == VK_F8) g_trace_mark.store(1);
         else if (w == VK_F6) g_trace_mark.store(2);
@@ -677,6 +761,20 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       host::log(w ? "window: the game is in front again" : "window: another program took the focus");
       if (w) g_activated.store(true);
       break;
+    // The game window's place (place_save), the moment it changes: a drag or resize ends, or the window lands on
+    // another monitor (Win+Shift+Arrow moves a borderless window with no drag). Not only at close: a game that
+    // ends on its own may never get a close.
+    case WM_EXITSIZEMOVE:
+      place_save();
+      break;
+    case WM_WINDOWPOSCHANGED:
+      if (g_place_window && h == g_hwnd && !IsIconic(h)) {
+        static HMONITOR last = nullptr;
+        const HMONITOR now = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        if (last && now != last) place_save();
+        last = now;
+      }
+      break;
     case WM_DISPLAYCHANGE:
       host::log("window: the desktop display mode changed to %ux%u, %u bits", (unsigned)LOWORD(l), (unsigned)HIWORD(l), (unsigned)w);
       break;
@@ -698,6 +796,12 @@ bool pad_menu_chord() {
   return yougame::channel_menu_key("pad");
 }
 }  // namespace
+
+void window_remember_place(const std::string& settings_path) {
+  const size_t slash = settings_path.find_last_of("/\\");
+  g_place_file = (slash == std::string::npos ? std::string() : settings_path.substr(0, slash + 1)) + "window-place.ini";
+  log("window: its place is kept in %s", g_place_file.c_str());
+}
 
 #ifdef _WIN32
 void window_prefer_background(bool) {}
@@ -749,8 +853,10 @@ void* window_create(int w, int h, const wchar_t* title, bool visible, bool flip)
   const bool boxed = yougame::embedded();
   if (yougame::embed_toplevel()) r = {0, 0, w, h};
   // A first size taller or wider than the desktop's work area put the picture's bottom edge (and the
-  // status line drawn on it) under the taskbar; cap it the way apply_client_size does for later sizes.
-  if (!boxed && !yougame::embed_toplevel()) {
+  // status line drawn on it) under the taskbar; cap it the way apply_client_size does for later sizes. A hidden
+  // test window is never capped: its client is the size asked, so the overlays are drawn at the picture's own size
+  // (11-29: capped to 1904x1001 under a 1920x1080 picture, every overlay in a test capture sat ~7% up and left).
+  if (!boxed && !yougame::embed_toplevel() && visible) {
     RECT work{};
     if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
       if (r.right - r.left > work.right - work.left) r.right = r.left + (work.right - work.left);
@@ -773,6 +879,28 @@ void* window_create(int w, int h, const wchar_t* title, bool visible, bool flip)
                            r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
   if (!g_hwnd) die("cannot create native window");
   g_window_thread = GetCurrentThreadId();
+  if ((visible || host::test_env::getenv("MELEE_TEST_WINDOW_PLACE")) && !boxed && !yougame::embed_toplevel() &&
+      !g_place_file.empty()) {
+    g_place_window = true;
+    // Where it was left, when that place is still on a monitor: the window keeps the size it was made
+    // with, its top left corner kept inside that monitor's work area so its title bar can be reached.
+    long x = 0, y = 0, pw = 0, ph = 0;
+    std::FILE* f = _wfopen(std::filesystem::u8path(g_place_file).c_str(), L"rb");
+    const bool read = f && std::fscanf(f, "%ld %ld %ld %ld", &x, &y, &pw, &ph) == 4 && pw > 0 && ph > 0;
+    if (f) std::fclose(f);
+    RECT saved{x, y, x + pw, y + ph}, now{};
+    const HMONITOR monitor = read ? MonitorFromRect(&saved, MONITOR_DEFAULTTONULL) : nullptr;
+    MONITORINFO mi{sizeof(mi)};
+    if (monitor && GetMonitorInfoW(monitor, &mi) && GetWindowRect(g_hwnd, &now)) {
+      const long ww = now.right - now.left, wh = now.bottom - now.top;
+      x = std::max<long>(mi.rcWork.left, std::min<long>(x, mi.rcWork.right - std::min<long>(ww, mi.rcWork.right - mi.rcWork.left)));
+      y = std::max<long>(mi.rcWork.top, std::min<long>(y, mi.rcWork.bottom - std::min<long>(wh, mi.rcWork.bottom - mi.rcWork.top)));
+      SetWindowPos(g_hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+      log("window: opened where it was left (%ld, %ld)", x, y);
+    } else if (read) {
+      log("window: its last place is on no monitor now; Windows places it");
+    }
+  }
   { std::lock_guard<std::mutex> lock(g_keys_mutex); apply_shortcuts(); }
   yougame::embed_window_ready(reinterpret_cast<uintptr_t>(g_hwnd));
   if (boxed) {
@@ -860,8 +988,45 @@ void* window_create(int w, int h, const wchar_t* title, bool visible, bool flip)
 
 namespace {
 bool g_fullscreen = false;
+
+// The game window's place as it closes: its windowed rectangle (the one from before borderless full screen
+// while in it). A borderless window moved to another monitor (Win+Shift+Arrow) is saved on that monitor.
+void place_save() {
+  if (!g_place_window || !g_hwnd || g_place_file.empty() || IsIconic(g_hwnd)) return;
+  RECT r{};
+  if (g_fullscreen) r = g_normal_rect;
+  else if (!GetWindowRect(g_hwnd, &r)) return;
+  if (r.right <= r.left || r.bottom <= r.top) return;
+  const HMONITOR now = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{sizeof(mi)};
+  if (MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) != now && GetMonitorInfoW(now, &mi))
+    OffsetRect(&r, mi.rcWork.left + 40 - r.left, mi.rcWork.top + 40 - r.top);
+  std::FILE* f = _wfopen(std::filesystem::u8path(g_place_file).c_str(), L"wb");
+  if (!f) return;
+  std::fprintf(f, "%ld %ld %ld %ld\n", (long)r.left, (long)r.top, (long)(r.right - r.left), (long)(r.bottom - r.top));
+  std::fclose(f);
+  log("window: place saved (%ld, %ld)", (long)r.left, (long)r.top);
+}
 }
 
+#ifdef _WIN32
+void window_match_alert() {
+  // In the YouGame app's player box the app is the window: a game there never flashes or takes the front.
+  if (!g_hwnd || yougame::embedded() || window_focused(g_hwnd)) return;
+  FLASHWINFO fi{sizeof fi, g_hwnd, FLASHW_ALL | FLASHW_TIMERNOFG, 0, 0};
+  FlashWindowEx(&fi);   // until the window comes to the front
+  if (!g_match_to_front) { host::log("window: a match was found: the taskbar button flashes"); return; }
+  if (IsIconic(g_hwnd)) ShowWindow(g_hwnd, SW_RESTORE);
+  // Windows lets a background program take the front only in some cases; an Alt press first is the usual way in.
+  INPUT alt[2]{};
+  alt[0].type = alt[1].type = INPUT_KEYBOARD;
+  alt[0].ki.wVk = alt[1].ki.wVk = VK_MENU;
+  alt[1].ki.dwFlags = KEYEVENTF_KEYUP;
+  SendInput(2, alt, sizeof(INPUT));
+  const bool ok = SetForegroundWindow(g_hwnd) != 0;
+  host::log("window: a match was found: brought to the front %s", ok ? "ok" : "refused by Windows (the taskbar button flashes)");
+}
+#endif
 void window_set_fullscreen(bool enabled) {
   static WINDOWPLACEMENT saved{sizeof(WINDOWPLACEMENT)};
   bool& fullscreen = g_fullscreen;
@@ -869,6 +1034,7 @@ void window_set_fullscreen(bool enabled) {
   if (yougame::embedded()) return;   // the player box is the page's to size
   if (enabled) {
     GetWindowPlacement(g_hwnd, &saved);
+    GetWindowRect(g_hwnd, &g_normal_rect);   // where it opens next time (place_save)
     MONITORINFO info{sizeof(info)};
     if (!GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &info)) return;
     // Keep WS_VISIBLE: replacing the style with a bare WS_POPUP hid the window, so the desktop
@@ -883,6 +1049,7 @@ void window_set_fullscreen(bool enabled) {
     SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
   }
   fullscreen = enabled;
+  place_save();
 }
 
 bool window_is_fullscreen() { return g_fullscreen; }
@@ -909,7 +1076,7 @@ void window_report_spectate_view(int view) {
 }
 int window_spectate_choice() { return g_spectate_choice.exchange(-1); }
 void window_report_spectate_action(int action) {
-  if (options.spectate_owner) PostMessageW((HWND)(uintptr_t)options.spectate_owner, pip_message(), (WPARAM)(8192 | ((action & 3) << 8)), 0);
+  if (options.spectate_owner) PostMessageW((HWND)(uintptr_t)options.spectate_owner, pip_message(), (WPARAM)(8192 | ((action & 7) << 8)), 0);
 }
 int window_spectate_action() { return g_spectate_action.exchange(-1); }
 int window_pip_mode() { return g_pip; }
@@ -1076,6 +1243,8 @@ int window_take_trace_mark() { return g_trace_mark.exchange(0); }
 bool window_take_legacy_settings_toggle() { return g_legacy_settings_toggle.exchange(false); }
 int window_take_settings_controller_port() { return g_settings_controller_port.exchange(-1); }
 bool window_take_practice_toggle() { return g_practice_toggle.exchange(false); }
+bool window_take_media_toggle() { return g_media_toggle.exchange(false); }
+unsigned window_take_media_key() { return g_media_pad_key.exchange(0); }
 bool window_take_escape() { return g_escape_press.exchange(false); }
 const char* window_menu_key() { return yougame::stdio_bridge() ? yougame::parity::kMenuHint : "Esc"; }
 
@@ -1084,6 +1253,7 @@ void window_destroy() {
     std::lock_guard<std::mutex> lock(g_keys_mutex);
     for (const char* line : g_shortcut_keys.cancel().lines) yougame::parity::signals.emit(line);
   }
+  place_save();
   if (g_hwnd) { DestroyWindow(g_hwnd); g_hwnd = nullptr; }
 }
 
@@ -1738,9 +1908,20 @@ void apply_known_box_layout(int idx) {
   std::string lower = name;
   for (char& ch : lower) ch = (char)std::tolower((unsigned char)ch);
   const HidBindings generic = default_hid_bindings()[0], before_hat = hid_bindings_before_hat();
+  // A B0XX on firmware 4.x that an earlier version gave HayBox's layout (A and B swapped), and that the
+  // player never changed, takes its own.
+  const HidBindings haybox = haybox_dinput_bindings();
+  if (hidpad_b0xx_firmware4(idx) && std::memcmp(&g_hid_bindings[idx], &haybox, sizeof haybox) == 0) {
+    g_hid_bindings[idx] = b0xx_firmware4_bindings();
+    host::log("hid pad %d: %s, a B0XX on firmware 4.x: its own layout (was HayBox's)", idx + 1, name.c_str());
+    return;
+  }
   if (std::memcmp(&g_hid_bindings[idx], &generic, sizeof generic) != 0 &&
       std::memcmp(&g_hid_bindings[idx], &before_hat, sizeof before_hat) != 0) return;
-  if (lower.find("vjoy") != std::string::npos) {
+  if (hidpad_b0xx_firmware4(idx)) {
+    g_hid_bindings[idx] = b0xx_firmware4_bindings();
+    host::log("hid pad %d: %s, using the B0XX firmware 4.x layout", idx + 1, name.c_str());
+  } else if (lower.find("vjoy") != std::string::npos) {
     g_hid_bindings[idx] = vjoy_b0xx_bindings();
     host::log("hid pad %d: %s, using the B0XX (vJoy) layout", idx + 1, name.c_str());
   } else if (hidpad_frame1_dinput(idx)) {
@@ -1896,7 +2077,7 @@ bool input_load_script(const char* path) {
       else if (!strcmp(tok, "DL")) e.buttons |= PAD_LEFT; else if (!strcmp(tok, "DR")) e.buttons |= PAD_RIGHT;
       else if (!strncmp(tok, "sx=", 3)) e.sx = (int8_t)atoi(tok + 3); else if (!strncmp(tok, "sy=", 3)) e.sy = (int8_t)atoi(tok + 3);
       else if (!strncmp(tok, "cx=", 3)) e.cx = (int8_t)atoi(tok + 3); else if (!strncmp(tok, "cy=", 3)) e.cy = (int8_t)atoi(tok + 3);
-      else if (!strncmp(tok, "p=", 2)) { e.port = atoi(tok + 2) - 1; if (e.port < 0 || e.port > 3) e.port = 0; g_script_ports |= 1u << e.port; }
+      else if (!strncmp(tok, "p=", 2)) { e.port = atoi(tok + 2) - 1; if (e.port < 0 || e.port > 5) e.port = 0; g_script_ports |= 1u << e.port; }   // p=5, p=6: Triples' pads 5 and 6
     }
     g_script.push_back(e);
   }
@@ -2069,7 +2250,8 @@ static void note_script_presses(const PadState out[4]) {
   tick.probe_pad = tick.pad;
 }
 
-static void script_pads(uint32_t frame, bool update_state, PadState out[4]) {
+// first/count: the ports filled, out[0] being port `first` (input_poll_extra asks for 4 and 5, Triples).
+static void script_pads(uint32_t frame, bool update_state, PadState out[], int first = 0, int count = 4) {
 #ifdef YOUGAME_AGENT_TEST_HOOK
   if (!agent_input_allowed(yougame::agent_test::InputKey::Script)) return;
 #endif
@@ -2103,9 +2285,10 @@ static void script_pads(uint32_t frame, bool update_state, PadState out[4]) {
   if (in_section && !g_script_has_scene_wait && script_pad_frames() && g_pad_frame.load(std::memory_order_relaxed) > 0)
     rel = (uint32_t)g_pad_frame.load(std::memory_order_relaxed) + 1;   // the game frame this poll is for
   if (in_section && g_script_loop && (!g_script_has_scene_wait || use_match_frame)) rel %= g_script_loop;
-  for (int port = 0; port < 4; ++port) {
+  for (int slot = 0; slot < count; ++slot) {
+    const int port = first + slot;
     if (port && !(g_script_ports & (1u << port))) continue;
-    out[port].err = 0;
+    out[slot].err = 0;
     const ScriptEntry* cur = nullptr;
     for (const ScriptEntry& e : g_script) {
       if (e.port != port) continue;
@@ -2122,7 +2305,7 @@ static void script_pads(uint32_t frame, bool update_state, PadState out[4]) {
       } else if (!in_section && e.frame <= frame) cur = &e;
     }
     if (cur) {
-      PadState& q = out[port];
+      PadState& q = out[slot];
       q.button = cur->buttons; q.stick_x = cur->sx; q.stick_y = cur->sy; q.sub_x = cur->cx; q.sub_y = cur->cy;
       // A digital L/R press on hardware bottoms the trigger out, so mirror that when the script
       // did not ask for a specific analog value (light shield needs the explicit l=/r= token).
@@ -2137,8 +2320,12 @@ static void script_pads(uint32_t frame, bool update_state, PadState out[4]) {
 // side_effects: the game's own poll, which may re-point a port at a renamed HID slot and records
 // what feeds each port; the early-input sampler reads with false, under the same lock.
 static std::mutex g_devices_mutex;
+// Triples (MuHostApi.pad_read_extra): pads 5 and 6 as the game's last poll left them, game thread only.
+static PadState g_extra_pads[2] = {{0, 0, 0, 0, 0, 0, 0, 0, 0, -1}, {0, 0, 0, 0, 0, 0, 0, 0, 0, -1}};
+static PortSource g_extra_feeding[2] = {{DeviceKind::None, -1}, {DeviceKind::None, -1}};   // what feeds pads 5 and 6 (rumble)
+// extra: when given, pads 5 and 6 (Triples): the next connected controllers that no port 1-4 is set to.
 static void read_devices(PadState out[4], InputDebugSnapshot& debug, bool side_effects,
-                         PadState* keyboard_navigation = nullptr, bool console = false) {
+                         PadState* keyboard_navigation = nullptr, bool console = false, PadState* extra = nullptr) {
   // Poll every physical source unconditionally, then route each in-game port to
   // whichever device g_port_sources[port] assigns it to. This lets keyboard, an
   // Xbox pad, and the GC adapter all drive different ports at the same time.
@@ -2338,10 +2525,44 @@ static void read_devices(PadState out[4], InputDebugSnapshot& debug, bool side_e
     debug.ports[port] = out[port];
     debug.feeding[port] = src;
   }
+  // Triples: pads 5 and 6 take the next connected controllers no port 1-4 is set to, in the order GameCube
+  // adapter, Xbox, PlayStation, Switch Pro, box: four adapter ports and two Xbox pads are six players
+  // with nothing to set up. Same poll as ports 1-4, so they are exactly as fresh.
+  if (extra) {
+    extra[0] = {}; extra[0].err = -1; extra[1] = {}; extra[1].err = -1;
+    PortSource feeding[2] = {{DeviceKind::None, -1}, {DeviceKind::None, -1}};
+    int n = 0;
+    auto take = [&](DeviceKind kind, int index, bool connected, const PadState& pad) {
+      if (!connected || n >= 2) return;
+      for (int port = 0; port < 4; ++port)
+        if (debug.feeding[port].kind == kind && debug.feeding[port].index == index) return;
+      feeding[n] = {kind, index};
+      extra[n++] = pad;
+    };
+    for (int i = 0; i < 4; ++i) take(DeviceKind::GCAdapter, i, (gc_mask & (1u << i)) != 0, gc[i]);
+    for (int i = 0; i < 4; ++i) take(DeviceKind::XInputPad, i, xin_connected[i], xin[i]);
+    for (int i = 0; i < 4; ++i) take(DeviceKind::DS4Pad, i, ds4_connected[i], ds4[i]);
+    for (int i = 0; i < 4; ++i) take(DeviceKind::SwitchPro, i, swpro_connected[i], swpro[i]);
+    for (int i = 0; i < 4; ++i) take(DeviceKind::HidPad, i, hid_connected[i], hid[i]);
+    if (side_effects) { g_extra_feeding[0] = feeding[0]; g_extra_feeding[1] = feeding[1]; }
+  }
   // Background input off and another window in front: every port stays plugged in but neutral.
-  if (!focused && !g_background_input)
+  // The arena's viewer in front: its presses are its own (GitHub #143: B on the viewer backed this game out of the
+  // lobby's select and on to the title screen, and the room kept waiting for the player).
+  bool viewer_front = false;
+  if (!focused) {
+    const unsigned long viewer = g_viewer_pid.load(std::memory_order_relaxed);
+    DWORD front_pid = 0;
+    if (viewer) { if (HWND front = GetForegroundWindow()) GetWindowThreadProcessId(front, &front_pid); }
+    viewer_front = viewer && front_pid == viewer;
+  }
+  if (!focused && (!g_background_input || viewer_front)) {
     for (int port = 0; port < 4; ++port)
       if (out[port].err == 0) { const auto err = out[port].err; out[port] = {}; out[port].err = err; debug.ports[port] = out[port]; }
+    if (extra)
+      for (int i = 0; i < 2; ++i)
+        if (extra[i].err == 0) { extra[i] = {}; extra[i].err = 0; }
+  }
   debug.keyboard_actions = keyboard_actions;
 }
 
@@ -2476,7 +2697,38 @@ struct UiSnapshot {
       if (opened_here) g_settings_controller_port.store(i, std::memory_order_release);
       if (settings_shortcut::poll_practice(pads[i].err == 0, pads[i].button, g_ui_practice_chord_held[i]))
         g_practice_toggle.store(true, std::memory_order_release);   // same as Tab
-      const bool start_taken = g_ui_settings_chord_held[i] || g_ui_practice_chord_held[i] ||
+      if (mu_plugin::media_loaded() && settings_shortcut::practice_chord().load(std::memory_order_relaxed) != kMediaChord &&
+          settings_shortcut::poll_chord(pads[i].err == 0, pads[i].button, g_ui_media_chord_held[i], kMediaChord))
+        g_media_toggle.store(true, std::memory_order_release);      // same as F3
+      {
+        const uint16_t was = g_media_pad_prev[i];
+        g_media_pad_prev[i] = pads[i].err == 0 ? raw_buttons : 0;
+        const bool in_match = (scene_major == 0x02 || scene_major == 0x08) && scene_minor == 0x02;
+        static const bool pad_source = (mu_plugin::set_pad_source([](int port) -> uint32_t { return g_media_pad_prev[port]; }), true);
+        (void)pad_source;
+        if (mu_plugin::media_loaded() && in_match && !replay_control::active() && pads[i].err == 0) {
+          const uint16_t pressed = (uint16_t)(raw_buttons & ~was);
+          // Each track button: one button or a combo SHFFL picked (owner 11-29: "rebindable ... any hotkey and combo"),
+          // all of it held with its last button pressed now. Start and Z held but not part of it keep it off (the
+          // game's own Start + D-pad + Z shortcuts).
+          // The longest combo held wins (a combo that contains another binding's button beats that binding).
+          static const unsigned kVk[MU_PAD_ACTIONS] = {VK_MEDIA_PREV_TRACK, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_VOLUME_UP, VK_VOLUME_DOWN};
+          // Held for 20 frames, not just pressed (owner 12-01: "i keep accidentally starting a song with taunt"): a tap
+          // in a fight changes nothing; the binding fires once per hold.
+          (void)pressed;
+          static int hold_action[4] = {-1, -1, -1, -1}, hold_frames[4] = {};
+          int best = -1, best_n = 0;
+          for (int k = 0; k < MU_PAD_ACTIONS; ++k) {
+            const uint16_t want = (uint16_t)mu_plugin::pad_action(k);
+            if (!want || (raw_buttons & want) != want || (raw_buttons & (0x1000u | 0x0010u) & ~want)) continue;
+            int n = 0; for (uint16_t b = want; b; b &= (uint16_t)(b - 1)) ++n;
+            if (n > best_n) { best = k; best_n = n; }
+          }
+          if (best != hold_action[i]) { hold_action[i] = best; hold_frames[i] = 0; }
+          if (best >= 0 && ++hold_frames[i] == 20) g_media_pad_key.store(kVk[best] | MU_MEDIA_KEY_PAD, std::memory_order_release);
+        }
+      }
+      const bool start_taken = g_ui_settings_chord_held[i] || g_ui_practice_chord_held[i] || g_ui_media_chord_held[i] ||
                                ((raw_buttons & 0x1000) && !(menu_buttons & 0x1000));
       settings_shortcut::hold_lone_start(training && pads[i].err == 0, start_taken, raw_buttons,
                                          pads[i].button, g_ui_start_waited[i]);
@@ -2534,6 +2786,13 @@ struct UiSnapshot {
   }
 };
 
+// Chat (hle/chat.h): a controller's Z + D-pad Up opens its keyboard; while it types (and while the PC
+// keyboard types, for the ports the keys feed) the game reads that controller as left alone.
+static_assert(sizeof(PadState) == sizeof(chat::PadView), "chat reads the pads as the game does");
+static void chat_filter_pads(PadState out[4]) {
+  chat::filter_pads(reinterpret_cast<chat::PadView*>(out), g_keyboard_port_mask.load(std::memory_order_relaxed), retrace_count());
+}
+
 void input_poll(PadState out[4]) {
   controller_relay::GamePoll relay_poll;
   perf::Scope work_cost(perf::Stage::Input);
@@ -2550,9 +2809,12 @@ void input_poll(PadState out[4]) {
   }
   if (input_script_active()) {
     script_pads(retrace_count(), true, out);
+    g_extra_pads[0] = {}; g_extra_pads[0].err = -1; g_extra_pads[1] = {}; g_extra_pads[1].err = -1;
+    script_pads(retrace_count(), false, g_extra_pads, 4, 2);   // p=5, p=6 (Triples)
     if (latency_trace_enabled()) note_script_presses(out);
     route_takeover(out);
     if (const uint16_t held = g_test_hold.load(std::memory_order_relaxed)) { out[0].button |= held; out[0].err = 0; }
+    chat_filter_pads(out);
     midtick_note_poll();
     // Scripted runs took this return before the overlay's copy was made below, so the controller
     // overlay stayed blank whenever a script was driving. It is the only way to see the overlay
@@ -2563,7 +2825,7 @@ void input_poll(PadState out[4]) {
   InputDebugSnapshot debug{};
   {
     std::lock_guard<std::mutex> devices(g_devices_mutex);
-    read_devices(out, debug, true, &ui.keyboard_navigation);
+    read_devices(out, debug, true, &ui.keyboard_navigation, false, g_extra_pads);
   }
   ui.gamecube = debug.gc_mask != 0;
   const auto takeover = route_takeover(out);
@@ -2578,6 +2840,7 @@ void input_poll(PadState out[4]) {
   (void)takeover;
 #endif
   if (const uint16_t held = g_test_hold.load(std::memory_order_relaxed)) { out[0].button |= held; out[0].err = 0; }
+  chat_filter_pads(out);
   { std::lock_guard<std::mutex> lock(g_last_pads_mutex); for (int port = 0; port < 4; ++port) g_last_pads[port] = out[port]; }
   // MELEE_TEST_PAD_TRACE=<file> (tests only, hidden runs): one line each time a port's input changes,
   // as the game will read it, so a test that drives a controller can check every press arrived.
@@ -2713,10 +2976,19 @@ bool input_changed_since_poll(double tick_start) {
   return false;
 }
 
+void input_poll_extra(PadState out[2]) {
+  out[0] = g_extra_pads[0];
+  out[1] = g_extra_pads[1];
+}
+
 void input_read_devices(PadState out[4]) {
   InputDebugSnapshot debug{};
-  std::lock_guard<std::mutex> devices(g_devices_mutex);
-  read_devices(out, debug, false);
+  {
+    std::lock_guard<std::mutex> devices(g_devices_mutex);
+    read_devices(out, debug, false);
+  }
+  // The early-input sampler sends what it reads: a typing controller reads neutral here too.
+  chat::neutralize_pads(reinterpret_cast<chat::PadView*>(out), g_keyboard_port_mask.load(std::memory_order_relaxed));
 }
 
 void input_read_console_devices(PadState out[4]) {
@@ -2740,6 +3012,9 @@ void input_read_console_devices(PadState out[4]) {
     if (debug.feeding[i].kind == DeviceKind::Keyboard) { out[i] = {}; out[i].err = -1; }
   for (int i = 0; i < 4; ++i)
     ui.keyboard_ports[i] = out[i].err == 0 && debug.feeding[i].kind == DeviceKind::Keyboard;
+  // Test runs (--script): the script drives this read too, as it does input_poll's, so a replay's controls and a
+  // session's menus can be checked hidden (they read only this path; scripted presses never reached them before).
+  if (input_script_active()) script_pads(retrace_count(), false, out);
   { std::lock_guard<std::mutex> lock(g_last_pads_mutex); for (int i = 0; i < 4; ++i) g_last_pads[i] = out[i]; }
 }
 
@@ -2772,6 +3047,8 @@ void input_script_peek(uint32_t retrace, PadState out[4]) {
 
 std::atomic<bool> g_rumble_enabled{true};
 bool g_background_input = true;
+bool g_match_to_front = true;
+std::atomic<unsigned long> g_viewer_pid{0};
 
 namespace {
 // Serialize motor commands with the all-off action. A motor-on request that began before
@@ -2839,7 +3116,7 @@ void log_first_rumble(int game_port, const char* where) {
 }  // namespace
 
 void input_rumble(int game_port, bool on) {
-  if (game_port < 0 || game_port > 3) return;
+  if (game_port < 0 || game_port > 5) return;   // 4 and 5: Triples' pads 5 and 6
   std::lock_guard<std::mutex> lock(g_rumble_mutex);
   // The Lossless adapter's lag test (lag_test_codes.h): its start signal is the character select's
   // rumble on all four ports, which the adapter itself listens for. Dolphin in that setup sends port
@@ -2852,7 +3129,7 @@ void input_rumble(int game_port, bool on) {
     return;
   }
   if (!g_rumble_enabled.load()) on = false;
-  const PortSource& src = g_port_feeding[game_port];   // where the input came from, fallback included
+  const PortSource& src = game_port < 4 ? g_port_feeding[game_port] : g_extra_feeding[game_port - 4];   // where the input came from, fallback included
   const bool valid = src.index >= 0 && src.index < 4;
   if (valid && controller_relay::rumble(src.kind,src.index,on)) return;
   if (src.kind == DeviceKind::GCAdapter && valid) { gcadapter_rumble(src.index, on); if (on) log_first_rumble(game_port, "GameCube adapter"); }
@@ -3027,6 +3304,18 @@ void input_debug_snapshot(InputDebugSnapshot& snapshot) {
         if (src.index >= 0 && src.index < 4 && (gc_mask & (1u << src.index))) snapshot.ports[port] = gc[src.index];
         break;
       case DeviceKind::None: default: break;
+    }
+    // Controls' "Invert stick" toggles, for a pad read by any other reader too (11-29 report: a rectangle over USB
+    // that identifies as another kind of pad had up and down reversed, and the toggles did nothing). The generic
+    // HID reader applies them itself.
+    if (src.kind != DeviceKind::HidPad && src.kind != DeviceKind::None && g_hid_stick_invert[port]) {
+      PadState& p = snapshot.ports[port];
+      const uint8_t inv = g_hid_stick_invert[port];
+      auto flip = [](int8_t v) { return (int8_t)std::clamp(-(int)v, -128, 127); };
+      if (inv & HID_INVERT_STICK_X) p.stick_x = flip(p.stick_x);
+      if (inv & HID_INVERT_STICK_Y) p.stick_y = flip(p.stick_y);
+      if (inv & HID_INVERT_CSTICK_X) p.sub_x = flip(p.sub_x);
+      if (inv & HID_INVERT_CSTICK_Y) p.sub_y = flip(p.sub_y);
     }
   }
 }

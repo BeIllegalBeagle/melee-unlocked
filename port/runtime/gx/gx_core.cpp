@@ -908,6 +908,16 @@ void bp_write(uint32_t value) {
       // held in between rides along (tobj.c and psdisp.c both use a stack local).
       // Mask to the real field or those stale bits become a wild address.
       uint32_t src = ((g_bp.reg[BP_LOADTLUT0] & 0x1FFFFFu) << 5) & 0x3FFFFFFFu;
+      // The Source Port's GXInitTlutObj clears the object and keeps the source address's bits 21..23 in
+      // those reserved bits, so a palette above 64 MB is reached: the skins drawn online live at 96 MB
+      // (source_host.cpp skin_visual), and their paletted textures read garbage from 32 MB otherwise
+      // (Animelee's Jigglypuff hats drew black). Used only where the game is given more than 64 MB and
+      // the whole palette lies in it; otherwise (the Static Recomp, stale bits) the 21-bit address as before.
+      {
+        const uint32_t wide = ((g_bp.reg[BP_LOADTLUT0] & 0xFFFFFFu) << 5) & 0x3FFFFFFFu;
+        if (wide != src && host::ram_size > (64u << 20) && wide >= (64u << 20) && (uint64_t)wide + count <= host::ram_size)
+          src = wide;
+      }
       if (tmem_addr + count <= sizeof g_tmem) {
         std::memcpy(g_tmem + tmem_addr, host::ptr(0x80000000u | src, count), count);
         ++g_tmem_generation;
@@ -1325,9 +1335,12 @@ void lightweight_debug(const Frame& f, const LightweightFilter& e) {
       back = std::min(back, z); front = std::max(front, z);
     }
     zmin = std::min(zmin, back); zmax = std::max(zmax, front);
-    if (detail && !lightweight_background(e, f, d))   // MELEE_TEST_LIGHTWEIGHT_LOG=2: every stage piece that stays
-      host::log("lightweight: kept draw %zu, %u vertices, z %.1f..%.1f, stage map %d%s", (size_t)(&d - f.draws.data()), d.vertex_count,
-                back, front, d.stage_map == 0xFF ? -1 : (int)(d.stage_map & 0x3F), (d.stage_map != 0xFF && (d.stage_map & 0x80)) ? " scenery" : "");
+    if (detail) {   // MELEE_TEST_LIGHTWEIGHT_LOG=2: every stage piece, kept or skipped, with its map's marks
+      const bool skip = lightweight_background(e, f, d);
+      host::log("lightweight: %s draw %zu, %u vertices, z %.1f..%.1f, stage map %d%s%s", skip ? "skipped" : "kept", (size_t)(&d - f.draws.data()),
+                d.vertex_count, back, front, d.stage_map == 0xFF ? -1 : (int)(d.stage_map & 0x3F),
+                (d.stage_map != 0xFF && (d.stage_map & 0x80)) ? " scenery" : "", (d.stage_map != 0xFF && (d.stage_map & 0x40)) ? " close-props" : "");
+    }
   }
   host::log("lightweight: draws %zu, world %u (skinned %u, owned %u), other cameras %u, fighters %s at z %.1f, stage z %.1f..%.1f",
             f.draws.size(), world, skinned, owned, other_camera, e.have_fighters ? "found" : "none", e.fighter_far, zmin, zmax);
@@ -1354,6 +1367,9 @@ void set_css_background_free(bool on) { g_css_background_free.store(on, std::mem
 bool css_background_free_active() { return g_css_background_free.load(std::memory_order_relaxed); }
 void set_player_tags_always(bool on) { g_player_tags_always.store(on, std::memory_order_relaxed); }
 bool player_tags_always_active() { return g_player_tags_always.load(std::memory_order_relaxed); }
+static std::atomic<uint32_t> g_triples_flags{3};
+void set_triples_flags(uint32_t flags) { g_triples_flags.store(flags, std::memory_order_relaxed); }
+uint32_t triples_flags_active() { return g_triples_flags.load(std::memory_order_relaxed); }
 const uint8_t kShieldColorRgb[kShieldColorCount][3] = {
     {0xF2, 0x59, 0x59}, {0x66, 0x66, 0xFF}, {0xFF, 0xBF, 0x40}, {0x4D, 0xE6, 0x4D}, {0x4D, 0xE6, 0xE6},
     {0xF2, 0x59, 0xF2}, {0xFF, 0x9C, 0x00}, {0xAF, 0xFF, 0x25}, {0xFF, 0x76, 0xFA}, {0xA0, 0x49, 0xE2},

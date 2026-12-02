@@ -91,6 +91,8 @@ class Session {
   // Every room message goes through here. True when it was a lobby frame (welcome.muLobby included).
   bool receive(const json& m) {
     if (!m.is_object()) return false;
+    if (take_rules_x(m)) return true;
+    if (take_chat(m)) return true;
     if (m.value("t", json()) == "welcome" && m.count("muLobby")) return take(decode(m["muLobby"], opt_.profile));
     return take(decode(m, opt_.profile));
   }
@@ -106,6 +108,14 @@ class Session {
       out.push_back(hover_frame(1, local_hover_));
       local_hover_sent_ = local_hover_; local_hover_has_sent_ = true;
       local_hover_pending_ = false; local_hover_sent_at_ = now;
+    }
+    // The host's items and damage go before anything queued with them (a Start right after a change), and
+    // again every few seconds so a player who joins later has them before the next Start.
+    if (!doubles() && is_host() && rules_x_mine_ok_ && lobby_open() && (rules_x_sent_at_ == 0 || now >= rules_x_sent_at_ + kRulesXMs)) {
+      json x = json::array();
+      for (uint8_t b : rules_x_mine_) x.push_back(b);
+      out.push_back({{"t", "msg"}, {"d", {{"kind", "mu-rules-x"}, {"v", 1}, {"id", opt_.me}, {"x", std::move(x)}}}});
+      rules_x_sent_at_ = now ? now : 1;
     }
     for (auto& f : queue_) out.push_back(std::move(f));
     queue_.clear();
@@ -218,6 +228,43 @@ class Session {
     if (!host_can() || !cpu_seat(seat)) return false;
     return shared(unpick_frame(seat, &state_.rev));
   }
+  // ---- the host's items and damage (MU_LOBBY_OP_RULES_X): between the room's games as a room message, never
+  // Rooms' own rules (it takes only the basic keys). Every game in the room plays the host's. ----
+  static constexpr size_t kRulesX = 11;
+  static constexpr uint64_t kRulesXMs = 3000;
+  using RulesX = std::array<uint8_t, kRulesX>;
+  static bool rules_x_valid(const RulesX& x) { return (x[0] == 0xFF || x[0] <= 4) && x[9] >= 5 && x[9] <= 20 && x[10] == 0; }
+  bool set_rules_x(const RulesX& x) {
+    if (doubles() || !is_host() || !rules_x_valid(x)) return false;
+    if (rules_x_mine_ok_ && x == rules_x_mine_) return true;
+    rules_x_mine_ = x; rules_x_mine_ok_ = true; rules_x_sent_at_ = 0;   // out with the next frames
+    return true;
+  }
+  // The room's: this player's own as the host, else the last the host sent. False: none yet (items off).
+  bool rules_x(RulesX* out) const {
+    if (doubles() || !out) return false;
+    if (is_host()) { if (!rules_x_mine_ok_) return false; *out = rules_x_mine_; return true; }
+    const int h = state_.host;
+    if (h < 0 || h >= (int)kSeatsMax || !rules_x_ok_ || state_.seats[(size_t)h].id.empty() || state_.seats[(size_t)h].id != rules_x_from_) return false;
+    *out = rules_x_;
+    return true;
+  }
+  // ---- chat (chat.h) on the lobby's select: lines as room messages to everyone in the room. The sender's name
+  // and id come from the room's seats, never from the line. ----
+  bool send_chat(const std::vector<uint8_t>& bytes) {
+    if (my_seat() < 0 || bytes.empty() || bytes.size() > 1000) return false;
+    json b = json::array();
+    for (uint8_t c : bytes) b.push_back(c);
+    queue_.push_back({{"t", "msg"}, {"d", {{"kind", "mu-chat"}, {"v", 1}, {"id", opt_.me}, {"b", std::move(b)}}}});
+    return true;
+  }
+  struct ChatLine { std::string id, name; std::vector<uint8_t> bytes; };
+  std::vector<ChatLine> take_chat_lines() {
+    std::lock_guard<std::mutex> lk(chat_mutex_);
+    std::vector<ChatLine> out;
+    out.swap(chat_in_);
+    return out;
+  }
   bool set_rules(const Rules& r) {
     if (doubles() || !host_can() || !rules_ok(r) || (r.squad && !squad_available())) return false;   // Doubles: fixed (Rooms: fixed_rules)
     return shared(rules_frame(r, state_.rev));
@@ -273,6 +320,8 @@ class Session {
   bool known() const { return known_; }
   const State& state() const { return state_; }
   int64_t rev() const { return state_.rev; }
+  // The room's seats: 4, or 6 once Rooms seats six (2 in Doubles).
+  int size() const { return state_.size; }
   int my_seat() const {
     for (const auto& s : state_.seats) if (s.kind == Kind::Human && s.id == opt_.me) return s.seat;
     return -1;
@@ -294,10 +343,11 @@ class Session {
       // then pick_required, and refuses a ranked queue (unranked_only).
       if (searching()) return StartBlock::Searching;
       if (!lobby_open()) return StartBlock::MatchActive;
-      // Ranked is people only: a CPU partner or a second controller can't earn or lose rating.
+      // Ranked rates people. Guest 1 (the second controller, Kind::Local) plays on this account's
+      // rank: the result lists local:<connection>:1 and the ticket keeps local_partner. A CPU has none.
       if (ranked())
         for (int i = 0; i < kDoublesSeats; ++i)
-          if (state_.seats[i].kind == Kind::Cpu || state_.seats[i].kind == Kind::Local) return StartBlock::RankedHumans;
+          if (state_.seats[i].kind == Kind::Cpu) return StartBlock::RankedHumans;
       for (int i = 0; i < kDoublesSeats; ++i)
         if (state_.seats[i].kind != Kind::Open && !state_.seats[i].picked) return StartBlock::PickRequired;
       if (ready_seen_)
@@ -434,8 +484,8 @@ class Session {
   }
   void adopt(const State& s) {
     const int before = my_seat();
-    std::array<std::string, kSeats> old_ids;
-    for (int i = 0; i < kSeats; ++i) old_ids[i] = known_ && state_.seats[i].kind == Kind::Human ? state_.seats[i].id : "";
+    std::array<std::string, kSeatsMax> old_ids;
+    for (int i = 0; i < kSeatsMax; ++i) old_ids[i] = known_ && state_.seats[i].kind == Kind::Human ? state_.seats[i].id : "";
     if (state_.seats[1].kind != s.seats[1].kind || state_.seats[1].connection_id != s.seats[1].connection_id) {
       local_hover_has_sent_ = local_hover_pending_ = false;
     }
@@ -524,8 +574,8 @@ class Session {
     if (push(hello)) { hello_seat_ = seat; squad_hello_ = squad; }
   }
   bool host_can() const { return is_host() && lobby_open(); }
-  // A seat the host may change: any of the four, or in Doubles only the partner's (seat 1).
-  bool seat_ok(int seat) const { return doubles() ? seat == 1 : seat >= 0 && seat < kSeats; }
+  // A seat the host may change: any of the room's (four, or six), or in Doubles only the partner's (seat 1).
+  bool seat_ok(int seat) const { return doubles() ? seat == 1 : seat >= 0 && seat < state_.size; }
   bool cpu_seat(int seat) const { return seat_ok(seat) && state_.seats[seat].kind == Kind::Cpu; }
   static bool pick_ok(const Pick& p) {
     return p.ch >= 0 && p.ch <= kCharMax && p.color >= 0 && p.color <= kColorMax && p.team >= 0 && p.team <= kTeamMax;
@@ -541,6 +591,42 @@ class Session {
     return push(std::move(f));
   }
 
+  // A room message with the host's items and damage (from anyone: rules_x() takes only the host's).
+  bool take_rules_x(const json& m) {
+    if (m.value("t", json()) != "msg" || !m.count("d") || !m["d"].is_object()) return false;
+    const json& d = m["d"];
+    if (d.value("kind", json()) != "mu-rules-x") return false;
+    const auto id = d.find("id"), x = d.find("x");
+    if (!integer_at(d, "v", 1, 1) || id == d.end() || !id->is_string() || x == d.end() || !x->is_array() || x->size() != kRulesX) return true;
+    RulesX r{};
+    for (size_t i = 0; i < kRulesX; ++i) { if (!integer((*x)[i], 0, 255)) return true; r[i] = (uint8_t)(*x)[i].get<int64_t>(); }
+    if (!rules_x_valid(r) || id->get<std::string>() == opt_.me) return true;
+    rules_x_ = r; rules_x_ok_ = true; rules_x_from_ = id->get<std::string>();
+    return true;
+  }
+  bool take_chat(const json& m) {
+    if (m.value("t", json()) != "msg" || !m.count("d") || !m["d"].is_object()) return false;
+    const json& d = m["d"];
+    if (d.value("kind", json()) != "mu-chat") return false;
+    const auto id = d.find("id"), b = d.find("b");
+    if (!integer_at(d, "v", 1, 1) || id == d.end() || !id->is_string() || b == d.end() || !b->is_array() || b->empty() || b->size() > 1000) return true;
+    const std::string who = id->get<std::string>();
+    if (who == opt_.me) return true;
+    std::string name;
+    for (const auto& s : state_.seats) if (s.kind == Kind::Human && s.id == who) { name = s.name; break; }
+    if (name.empty()) return true;   // only the room's own people
+    ChatLine line{who, name, {}};
+    for (const auto& c : *b) { if (!integer(c, 0, 255)) return true; line.bytes.push_back((uint8_t)c.get<int64_t>()); }
+    std::lock_guard<std::mutex> lk(chat_mutex_);
+    if (chat_in_.size() < 64) chat_in_.push_back(std::move(line));
+    return true;
+  }
+  std::mutex chat_mutex_;
+  std::vector<ChatLine> chat_in_;
+  RulesX rules_x_{}, rules_x_mine_{};
+  bool rules_x_ok_ = false, rules_x_mine_ok_ = false;
+  std::string rules_x_from_;
+  uint64_t rules_x_sent_at_ = 0;
   std::string squad_budget_;
   bool squad_hello_supported_ = true;
   bool squad_hello_ = false, start_squad_ = false, saved_rules_ok_ = false;
@@ -621,14 +707,14 @@ class Control {
     StartBlock start = StartBlock::NotSeated;
     std::string refusal, refusal_action;   // Rooms' last refusal of this player's frame
     uint32_t refusal_count = 0;
-    std::array<LinkInfo, kSeats> links{};  // by seat; empty for this player's own seat and open seats
+    std::array<LinkInfo, kSeatsMax> links{};  // by seat; empty for this player's own seat and open seats
     std::string room;                      // the room's code once known (the invite picker's room)
   };
   void post(Intent f) { std::lock_guard<std::mutex> lock(mutex_); intents_.push_back(std::move(f)); }
   View view() const { std::lock_guard<std::mutex> lock(mutex_); return view_; }
   // The session's thread, each turn: the posted intents in order, then the new view. links and room are
   // what the caller knows of the room right now.
-  void run(Session& s, const std::array<LinkInfo, kSeats>& links = {}, const std::string& room = {}) {
+  void run(Session& s, const std::array<LinkInfo, kSeatsMax>& links = {}, const std::string& room = {}) {
     std::vector<Intent> todo;
     { std::lock_guard<std::mutex> lock(mutex_); todo.swap(intents_); }
     for (auto& f : todo) f(s);

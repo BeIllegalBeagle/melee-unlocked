@@ -39,9 +39,10 @@
  *   u8 refusal_hint, u8 refusal_seq (bumps once per refusal Rooms sent this player),
  *   u8 arm (bumps each time a lobby is armed: the select that saw another one never leaves it),
  *   u8 note_seq (bumps once per drop recorded: the select shows each drop's note once, same text or not),
+ *   u8 seat_count (the room's seats: 4, or 6 once Rooms gives the Friends lobby six; seats past it are open),
  *   rules: u8 teams, u8 ff, u8 time, u8 stocks, u8 minutes, u8 pause,
  *   char note[MU_LOBBY_NOTE] (why the last match setup fell through, printable ASCII, NUL padded),
- *   4 seats * {u8 kind (MU_LOBBY_KIND_*), u8 level, u8 seat_flags (MU_LOBBY_S_*),
+ *   6 seats * {u8 kind (MU_LOBBY_KIND_*), u8 level, u8 seat_flags (MU_LOBBY_S_*),
  *              u8 hover ch, color, team, u8 pick ch, color, team,
  *              u8 route (MU_LOBBY_ROUTE_*), u8 rtt_hi, u8 rtt_lo (ms, big-endian),
  *              char name[MU_LOBBY_NAME] (printable ASCII, NUL padded),
@@ -52,7 +53,7 @@
 #include <string.h>
 
 #define MU_LOBBY_COMMAND 0xD9u          /* free on slippi_command: D0-D8 are Slippi's, E8-EF taken */
-#define MU_LOBBY_VERSION 6
+#define MU_LOBBY_VERSION 7
 
 #define MU_LOBBY_OP_ENTER 0
 #define MU_LOBBY_OP_READ 1
@@ -76,9 +77,15 @@
 #define MU_LOBBY_OP_LINEUP 19       /* {op, count, four char/color pairs}; unused pairs zero */
 #define MU_LOBBY_OP_CYCLE_MODE 20
 #define MU_LOBBY_OP_SQUAD_ADMISSION 21 /* after the game passed the budget scan */
-#define MU_LOBBY_OP_COUNT 22
+/* Friends: the host's items and damage (its native Rules and Item Switch screens), MU_LOBBY_RULES_X_SIZE bytes:
+ * {item frequency (0xFF off, 0-4), the match's item mask (8 bytes, big end, as StartMeleeRules x20), damage
+ * ratio (5-20, tenths), 0}. They travel between the room's games (not Rooms), every game plays the host's. */
+#define MU_LOBBY_OP_RULES_X 22
+#define MU_LOBBY_OP_COUNT 23
+#define MU_LOBBY_RULES_X_SIZE 11
 
-#define MU_LOBBY_SEATS 4
+#define MU_LOBBY_SEATS 6            /* the most a Friends room seats (Triples); a v1 room has 4 */
+#define MU_LOBBY_SEATS_V1 4
 #define MU_LOBBY_NONE 0xFF
 #define MU_LOBBY_NAME 16
 #define MU_LOBBY_CHAR_MAX 25
@@ -157,12 +164,12 @@
 #define MU_LOBBY_HINT_SQUAD_BUDGET 28
 #define MU_LOBBY_HINT_SQUAD_RULES 29
 #define MU_LOBBY_HINT_SQUAD_UNAVAILABLE 30
-#define MU_LOBBY_HINT_RANKED_HUMANS 31   /* Ranked Doubles: a CPU or second-controller partner can't play ranked */
+#define MU_LOBBY_HINT_RANKED_HUMANS 31   /* Ranked Doubles: a CPU partner can't play ranked. Guest 1 can. */
 #define MU_LOBBY_HINT_COUNT 32
 
 #define MU_LOBBY_RULES_SIZE 6
 #define MU_LOBBY_SEAT_SIZE (3 + 3 + 3 + 3 + MU_LOBBY_NAME + 9)
-#define MU_LOBBY_VIEW_HEAD 10
+#define MU_LOBBY_VIEW_HEAD 11
 #define MU_LOBBY_VIEW_SIZE \
     (MU_LOBBY_VIEW_HEAD + MU_LOBBY_RULES_SIZE + MU_LOBBY_NOTE + MU_LOBBY_SEATS * MU_LOBBY_SEAT_SIZE)
 
@@ -182,6 +189,7 @@ typedef struct MuLobbySeat {
 
 typedef struct MuLobbyView {
     unsigned char flags, mode, my_seat, host_seat, block_hint, refusal_hint, refusal_seq, arm, note_seq;
+    unsigned char seat_count;   /* MU_LOBBY_SEATS_V1 or MU_LOBBY_SEATS */
     MuLobbyRules rules;
     char note[MU_LOBBY_NOTE];
     MuLobbySeat seats[MU_LOBBY_SEATS];
@@ -231,7 +239,7 @@ static inline const char* mu_lobby_hint_text(unsigned hint)
     case MU_LOBBY_HINT_START_PARTNER: return "START finds a partner and opponents";
     case MU_LOBBY_HINT_FIXED_RULES: return "Doubles rules are fixed";
     case MU_LOBBY_HINT_UNRANKED_ONLY: return "Ranked Doubles is not open yet";
-    case MU_LOBBY_HINT_RANKED_HUMANS: return "Ranked needs a human partner or none";
+    case MU_LOBBY_HINT_RANKED_HUMANS: return "Ranked needs a person not a CPU";
     case MU_LOBBY_HINT_TEAM_MISMATCH: return "The other team has a different version";
     case MU_LOBBY_HINT_SEARCH_STOPPED: return "Search stopped. Press START to retry";
     default: return "";
@@ -260,6 +268,7 @@ static inline size_t mu_lobby_request_size(unsigned op)
     case MU_LOBBY_OP_HOVER: case MU_LOBBY_OP_PICK: return 4;
     case MU_LOBBY_OP_LINEUP: return 10;
     case MU_LOBBY_OP_RULES: return 1 + MU_LOBBY_RULES_SIZE;
+    case MU_LOBBY_OP_RULES_X: return 1 + MU_LOBBY_RULES_X_SIZE;
     case MU_LOBBY_OP_SEAT: return 3;
     case MU_LOBBY_OP_CPU_PICK: return 5;
     case MU_LOBBY_OP_LOCAL_SEAT: case MU_LOBBY_OP_START: case MU_LOBBY_OP_STAGE_SELECT: return 2;
@@ -281,6 +290,11 @@ static inline int mu_lobby_rules_ok(const unsigned char* r)
 {
     return r[0] <= 1 && r[1] <= 1 && r[2] <= 1 && r[3] >= MU_LOBBY_RULE_MIN && r[3] <= MU_LOBBY_RULE_MAX &&
            r[4] >= (r[2] ? MU_LOBBY_RULE_MIN : MU_LOBBY_NO_TIMER) && r[4] <= MU_LOBBY_RULE_MAX && r[5] <= 1;
+}
+
+static inline int mu_lobby_rules_x_ok(const unsigned char* x)
+{
+    return (x[0] == 0xFF || x[0] <= 4) && x[9] >= 5 && x[9] <= 20 && x[10] == 0;
 }
 
 /* Melee's own costume counts by fighter (gm_1601.c lbl_803D51A0 ncolors), for a build that never said. */
@@ -317,6 +331,7 @@ static inline int mu_lobby_request_ok(const unsigned char* p, size_t n)
         return 1;
     }
     case MU_LOBBY_OP_RULES: return mu_lobby_rules_ok(p + 1);
+    case MU_LOBBY_OP_RULES_X: return mu_lobby_rules_x_ok(p + 1);
     case MU_LOBBY_OP_SEAT: return p[1] < MU_LOBBY_SEATS && p[2] <= 9;
     case MU_LOBBY_OP_CPU_PICK:
         return p[1] < MU_LOBBY_SEATS && (p[2] == MU_LOBBY_NONE || mu_lobby_pick_ok(p[2], p[3], p[4]));
@@ -336,6 +351,7 @@ static inline size_t mu_lobby_view_encode(const MuLobbyView* v, unsigned char* o
     out[at++] = v->flags; out[at++] = v->mode; out[at++] = v->my_seat; out[at++] = v->host_seat;
     out[at++] = v->block_hint; out[at++] = v->refusal_hint; out[at++] = v->refusal_seq; out[at++] = v->arm;
     out[at++] = v->note_seq;
+    out[at++] = v->seat_count;
     out[at++] = v->rules.teams; out[at++] = v->rules.ff; out[at++] = v->rules.time;
     out[at++] = v->rules.stocks; out[at++] = v->rules.minutes; out[at++] = v->rules.pause;
     for (i = 0; i < MU_LOBBY_NOTE; ++i) {
@@ -372,12 +388,15 @@ static inline int mu_lobby_view_decode(const unsigned char* b, size_t n, MuLobby
     v->flags = b[at++]; v->mode = b[at++]; v->my_seat = b[at++]; v->host_seat = b[at++];
     v->block_hint = b[at++]; v->refusal_hint = b[at++]; v->refusal_seq = b[at++]; v->arm = b[at++];
     v->note_seq = b[at++];
+    v->seat_count = b[at++];
     v->rules.teams = b[at++]; v->rules.ff = b[at++]; v->rules.time = b[at++];
     v->rules.stocks = b[at++]; v->rules.minutes = b[at++]; v->rules.pause = b[at++];
     memcpy(v->note, b + at, MU_LOBBY_NOTE); at += MU_LOBBY_NOTE;
     v->note[MU_LOBBY_NOTE - 1] = 0;
-    if ((v->my_seat >= MU_LOBBY_SEATS && v->my_seat != MU_LOBBY_NONE) ||
-        (v->host_seat >= MU_LOBBY_SEATS && v->host_seat != MU_LOBBY_NONE) ||
+    if ((v->seat_count != MU_LOBBY_SEATS_V1 && v->seat_count != MU_LOBBY_SEATS) ||
+        ((v->mode & MU_LOBBY_M_DOUBLES) && v->seat_count != MU_LOBBY_SEATS_V1) ||
+        (v->my_seat >= v->seat_count && v->my_seat != MU_LOBBY_NONE) ||
+        (v->host_seat >= v->seat_count && v->host_seat != MU_LOBBY_NONE) ||
         v->block_hint >= MU_LOBBY_HINT_COUNT || v->refusal_hint >= MU_LOBBY_HINT_COUNT ||
         (v->mode & ~(MU_LOBBY_M_DOUBLES | MU_LOBBY_M_SEARCHING | MU_LOBBY_M_STAGE_SELECT | MU_LOBBY_M_LOCAL_OWNER | MU_LOBBY_M_SQUAD | MU_LOBBY_M_SQUAD_AVAILABLE | MU_LOBBY_M_RANKED)) ||
         ((v->mode & MU_LOBBY_M_RANKED) && !(v->mode & MU_LOBBY_M_DOUBLES)) ||
@@ -411,6 +430,7 @@ static inline int mu_lobby_view_decode(const unsigned char* b, size_t n, MuLobby
         }
         if (s->kind > MU_LOBBY_KIND_LOCAL || s->route > MU_LOBBY_ROUTE_UNKNOWN) return 0;
         if (s->kind == MU_LOBBY_KIND_LOCAL && (!(v->mode & MU_LOBBY_M_DOUBLES) || i != 1)) return 0;
+        if (i >= v->seat_count && s->kind != MU_LOBBY_KIND_OPEN) return 0;
     }
     if ((v->mode & MU_LOBBY_M_LOCAL_OWNER) && v->seats[1].kind != MU_LOBBY_KIND_LOCAL) return 0;
     return 1;

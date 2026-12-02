@@ -70,6 +70,10 @@ bool coming_soon();
 bool coming_soon_build();
 // YouGame's online rows can be offered: the app started the game, or the launcher's bridge is up.
 bool available();
+// An accepted launcher invite waits for the host, then keeps its rendezvous seat during play.
+bool launcher_room_plan(const std::string& code, const std::function<std::string(int)>& available,
+                        int& variant, std::string& arena, std::string& error);
+void launcher_room_close();
 // The local channel (yougame_channel.h): a game nothing started finds a running YouGame app on this
 // computer. start_channel probes once on its own thread, after the log is open (main, after
 // logging_ready); `automated` (--hidden/--headless) runs never probe unless MELEE_TEST_YOUGAME_CHANNEL=1,
@@ -133,6 +137,7 @@ void set_menu_service(int service);
 int menu_service();
 // Launcher only: YouGame is on another (older) release than this build. Asks the launcher again
 // (a local answer, under 2 s). Empty when this build is allowed or nothing is known.
+std::string listed_older_version();   // this release not listed yet: the listed one whose YouGame modes play (launcher)
 std::string behind_version_now(bool* can_restart = nullptr);   // can_restart: the launcher can start that release
 // Asks the launcher to start that release once this game closes, in `mode` ("ranked" or "direct").
 bool restart_older(const std::string& mode, std::string* error);
@@ -189,6 +194,10 @@ struct Identity {
 // signed in yet"; a failed answer is asked again after a few seconds. refresh_identity() asks
 // again now, in the background (the online menu's "log in", which re-read user.json for Slippi).
 Identity identity();
+// What a player typed where a code goes (owner 12-01): a YouGame name, a lobby's 3-letter code or its creator's name,
+// to a player code, through the launcher (muResolve). The text back when it has '#'; "" when nothing matches or no
+// launcher answers. lobby: the code is a listed lobby's (its creator's).
+std::string resolve_typed(const std::string& typed, bool* lobby = nullptr);
 void refresh_identity();
 // The first answer, waiting for it until `ms` after the first call of the process, never longer in
 // total (the online menu's status query at boot: answered before the identity arrived, the menus
@@ -235,7 +244,7 @@ std::string pick_friend_room(const std::function<bool()>& cancelled, const std::
 // The Friends lobby's invite (the empty door's A): the app's multi-invite picker for the lobby's room,
 // up to three friends, who take seats in the order they accept. Off the simulation thread; throws on
 // cancellation, a page error (RoomFull: the site's own words) or an invalid room.
-void lobby_invite(const std::string& room, const std::function<bool()>& cancelled);
+void lobby_invite(const std::string& room, const std::function<bool()>& cancelled, int seats = 4);   // seats: the room's (4 or 6)
 // The Doubles home's invite (the partner door's A): the app's single-friend Teams picker for the home.
 void doubles_invite(const std::string& room, const std::function<bool()>& cancelled);
 std::string slippi_link_status(const std::string& status);
@@ -272,6 +281,9 @@ struct Search {
 #endif
   int mode = 1;               // Slippi's ids: 0 ranked, 1 unranked, 2 direct, 3 teams
   std::string direct_code;    // the opponent's connect code (Direct)
+  // This player's Slippi connect code (empty when not signed in to Slippi): sent with the match details so the other
+  // player's Blocklist can name them by it on YouGame too (owner 11-28). Older builds ignore it.
+  std::string slippi_code;
   std::string friend_room;    // internal invite; never an opponent connect code
   uint16_t udp_port = 0;      // the netplay port; STUN and the punch run from it so the NAT mapping is the one ENet uses
   bool udp_port_fixed = false;   // udp_port was asked for (a fixed Slippi port): bound explicitly, else the system picks
@@ -293,6 +305,7 @@ struct Search {
   struct DoublesMatch {
     std::string url, ticket, room, home;
     bool ranked = false;   // the home searched the ranked queue: a best of 3, rated
+    bool local_partner = false;   // Guest 1 was in the home: the admission ticket keeps that seat's rank
   } doubles_match;
   // An arena game (slippi_arena.cpp under YouGame): the room players of this game, in ring order (ring slot n
   // plays port n+1), found in the arena's own room (arena_room below) instead of a room of their own. 2 to 4
@@ -304,6 +317,7 @@ struct Player {
   int port = 0;               // 1-based, the in-game port (room seat + 1)
   bool local = false;
   std::string id, name, code; // id: the room's player id
+  std::string slippi_code;    // the Slippi connect code that player's game sent, empty when none (Blocklist)
   std::string address;        // virtual "ip:port" in direct mode, otherwise the punched address; empty locally
 };
 
@@ -354,6 +368,12 @@ std::shared_ptr<const lobby::Plan> code_plan_now();
 // The game refused the Friends lobby's frozen setup before frame 1: a guest ends that match in the room
 // (lobby::Session::refuse_setup); the host's own call-off follows the park (next_match).
 void lobby_refuse_setup();
+// Chat on a Friends lobby or Doubles home (chat.h): in such a room now, this player's name there; send a line to
+// everyone in it; take the lines that came (the sender's name and room id from the room's seats).
+bool lobby_chat_room(std::string* my_name);
+void lobby_chat_send(const std::vector<uint8_t>& bytes);
+struct LobbyChatLine { std::string id, name; std::vector<uint8_t> bytes; };
+std::vector<LobbyChatLine> lobby_chat_take();
 // The Friends lobby's key: friends-lobby-1 ahead of this build's own compatibility key (64 at most).
 std::string friends_lobby_compatibility();
 
@@ -365,8 +385,8 @@ struct GameEnd {
   int winner = -1;              // 0-based port of the single winner as the caller read it, -1 none
   int end_method = 0;           // Slippi's: 1 TIME!, 2 GAME!, 7 No Contest (LRA-Start, disconnect, desync)
   int lras = -1;                // the port a No Contest names, -1 none
-  bool has_placements = false;  // placements[]: the record's four placement bytes (0 first, 0xFF none)
-  int placements[4] = {-1, -1, -1, -1};
+  bool has_placements = false;  // placements[]: the record's placement bytes (0 first, 0xFF none): four, six in Triples
+  int placements[6] = {-1, -1, -1, -1, -1, -1};
   int teams[4] = {-1, -1, -1, -1}; // actual negotiated match teams, by Slippi player index
   int stage = -1, frames = -1;  // the game's stage id and length, for the ranked report's detail
   int characters[2] = {-1, -1};
@@ -409,6 +429,15 @@ uint8_t local_rank();
 enum class Leave { Quit, Lost, Over, Next };
 // A Friends lobby room is parked (close_room Next or Lost) for the lobby's next search to adopt.
 bool lobby_parked();
+// The couch pair's Doubles fallback (owner 11-29: "make sure it works and turns off by itself when YouGame fixes it").
+// YouGame's Doubles queue counts tickets, so a couch pair (one ticket, two seats) is never placed. A home that searched
+// unranked Doubles this long with no placement (20 s with a couch partner, 30 s alone) stops the search and goes to a
+// public 2v2 Lobby instead (slippi_arena.cpp, the public board). Off for good, written beside the player's settings,
+// once YouGame's queue places a couch pair itself (a match room participant with localIndex 1).
+void set_doubles_fallback_file(const std::string& path);   // the player's user dir + "/doubles-fallback-off"
+bool doubles_fallback_off();
+int take_doubles_fallback();          // 0 none, 1 a couch pair, 2 a player alone: the main menu then opens the Lobby
+bool take_doubles_fallback_close();   // the Doubles home's select leaves (once)
 
 // The arena's room under YouGame (slippi_arena.cpp): one private room of friends::kArenaSeats for a whole arena,
 // made by its host and joined from an invite. It carries the arena's own messages; each game between two (or
@@ -431,6 +460,18 @@ bool pop(std::string* from, std::vector<uint8_t>* bytes);
 // -1 refused (`error` says why).
 void invite();
 int invite_state(std::string* error = nullptr);
+// Side connections for the Lobby (slippi_arena.cpp): 0 the door, a room on this player's own code that sends
+// friends on to the lobby they are in; 1 the messenger, a short visit to a friend's code room with an invite.
+// 2 the board: the room public Lobbies list themselves on (slippi_arena.cpp public_tick).
+// Each is its own room connection (ticket, socket, pings); state as above (2 open, -1 failed or ended).
+void side_open(int which, const std::string& code);
+void side_close(int which);
+int side_state(int which);
+std::string side_code(int which);
+std::string side_me(int which);
+std::vector<Seat> side_roster(int which);
+void side_send(int which, const std::string& conn, const std::vector<uint8_t>& bytes);   // conn "": everyone else
+bool side_pop(int which, std::string* from, std::vector<uint8_t>* bytes);
 }  // namespace arena_room
 // Leaves the room: the session is over (the game's online cleanup). Only Ranked reads `why`.
 void end_session(Leave why);

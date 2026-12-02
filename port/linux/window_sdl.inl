@@ -533,6 +533,8 @@ void* window_create(int w, int h, const wchar_t* title, bool visible) {
   return g_hwnd;
 }
 
+void window_match_alert() {}   // a match was found: no taskbar flash in the SDL window yet
+
 void window_set_fullscreen(bool enabled) {
 #ifdef MELEE_LINUX_X11_EMBED
   if (g_x11_embed) return;
@@ -695,6 +697,7 @@ int window_take_trace_mark() { return g_trace_mark.exchange(0); }
 bool window_take_legacy_settings_toggle() { return g_legacy_settings_toggle.exchange(false); }
 int window_take_settings_controller_port() { return g_settings_controller_port.exchange(-1); }
 bool window_take_practice_toggle() { return g_practice_toggle.exchange(false); }
+bool window_take_media_toggle() { return false; }   // no plugins on Linux yet
 bool window_take_escape() { return g_escape_press.exchange(false); }
 
 void window_destroy() {

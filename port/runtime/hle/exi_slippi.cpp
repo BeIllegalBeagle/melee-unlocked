@@ -3,6 +3,7 @@
 #include "yougame_agent_paths.h"
 #endif
 #include "exi_slippi.h"
+#include "../host/voice.h"
 #include "jukebox.h"
 #include "slippi_spectate.h"
 #include "slippi_playback.h"
@@ -105,6 +106,7 @@ inline uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint3
 FILE* g_file = nullptr;
 uint32_t g_written = 0;
 int32_t g_last_frame = -123;
+std::atomic<int> g_live_stocks[4] = {-1, -1, -1, -1};   // live_stocks: the Discord status's stock count
 time_t g_start_time = 0;
 std::map<uint8_t, std::map<uint8_t, uint32_t>> g_char_usage;   // player index -> internal character -> frames
 std::string g_replay_path;
@@ -144,6 +146,7 @@ const char* g_discard_reason = nullptr;   // why, for the log; null is the 20XX 
 void close_file() {
   if (!g_file) return;
   std::fclose(g_file); g_file = nullptr;
+  host::voice::replay::record_end(!g_discard_replay);   // its <replay>.voice goes with it
   if (g_discard_replay) {
     g_discard_replay = false;
     #ifdef YOUGAME_AGENT_TEST_HOOK
@@ -187,6 +190,7 @@ void create_file() {
   g_written = 0;
   g_char_usage.clear();
   g_last_frame = -123;
+  host::voice::replay::record_begin(g_replay_path);
 }
 
 // Diagnostic, off unless MELEE_DUMP_FIGHTERS=<first>:<last> (Slippi frame numbers) and
@@ -303,8 +307,12 @@ void write_to_file(const uint8_t* payload, uint32_t length, const char* option) 
   // What goes into the .slp also goes to the spectator server (Dolphin writes both from the same
   // bytes), whether or not a replay file is being saved.
   const bool file = g_file != nullptr;
+  if (length > 0x21 && payload[0] == CMD_RECEIVE_POST_FRAME_UPDATE && payload[5] < 4 && payload[6] == 0)
+    g_live_stocks[payload[5]].store(payload[0x21], std::memory_order_relaxed);
+  if (length > 0 && payload[0] == CMD_RECEIVE_GAME_INFO) for (auto& s : g_live_stocks) s.store(-1, std::memory_order_relaxed);
   if (file && length > 0 && payload[0] == CMD_RECEIVE_POST_FRAME_UPDATE && length >= 8) {
     g_last_frame = (int32_t)be32(payload + 1);
+    host::voice::replay::record_frame(g_last_frame);
     g_char_usage[payload[5]][payload[7]] += 1;
     dump_fighter(payload);
   }
@@ -885,6 +893,7 @@ void shutdown() {
 uint64_t replays_written() { return g_replays_written; }
 uint32_t gct_load_address() { return g_gct_address; }
 uint64_t commands_seen() { return g_commands; }
+int live_stocks(int player) { return player >= 0 && player < 4 ? g_live_stocks[player].load(std::memory_order_relaxed) : -1; }
 const std::string& replay_directory() { return g_replay_dir; }
 const std::string& last_replay_path() { return g_replay_path; }
 bool recording() { return g_file != nullptr; }

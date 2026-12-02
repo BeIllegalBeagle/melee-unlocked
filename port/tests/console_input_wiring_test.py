@@ -74,6 +74,20 @@ std::mutex g_ui_pad_mutex, g_devices_mutex, g_last_pads_mutex;
 PadState g_ui_pad{},g_ui_pads[4]{},g_ui_navigation_pads[4]{},g_last_pads[4]{};
 bool g_ui_has_pad=false,g_ui_gamecube=false,g_ui_settings_chord_held[4]{},g_ui_practice_chord_held[4]{};
 std::atomic<bool> g_ui_capture{false},g_settings_toggle{false},g_practice_toggle{false};
+// SHFFL (plugin) chord: never loaded in this fixture, so the media chord is never polled.
+namespace mu_plugin { bool media_loaded() { return false; } uint32_t pad_action(int) { return 0; } void set_pad_source(uint32_t (*)(int)) {} }
+enum { MU_PAD_PREVIOUS = 0, MU_PAD_NEXT = 1, MU_PAD_PLAY_PAUSE = 2, MU_PAD_VOLUME_UP = 3, MU_PAD_VOLUME_DOWN = 4, MU_PAD_ACTIONS = 5 };
+constexpr unsigned VK_MEDIA_PLAY_PAUSE = 0xB3, VK_VOLUME_UP = 0xAF, VK_VOLUME_DOWN = 0xAE;
+std::atomic<bool> g_media_toggle{false}; bool g_ui_media_chord_held[4]{};
+constexpr uint16_t kMediaChord = 0x1000u | 0x0002u | 0x0010u;
+// D-pad tracks in a match (never: the plugin is not loaded here) and the input script (none in this fixture).
+uint16_t g_media_pad_prev[4]{}; std::atomic<unsigned> g_media_pad_key{0};
+constexpr unsigned VK_MEDIA_NEXT_TRACK = 0xB0, VK_MEDIA_PREV_TRACK = 0xB1, MU_MEDIA_KEY_PAD = 0x10000u;
+namespace replay_control { bool active() { return false; } }
+#ifndef YOUGAME_AGENT_TEST_HOOK
+bool input_script_active() { return false; }
+#endif
+void script_pads(uint32_t, bool, PadState*, int = 0, int = 4) {}
 std::atomic<int> g_settings_controller_port{-1};
 std::atomic<uint8_t> g_keyboard_port_mask{0};
 void* g_hwnd=(void*)1; bool window_focused(void*) { return true; } bool g_background_input=true;
@@ -94,6 +108,12 @@ void current_scene(uint32_t* major,uint32_t* minor,uint32_t* frame) { *major=1; 
 int g_ui_start_waited[4]{};
 std::atomic<uint16_t> g_ui_withheld{0};
 namespace walter_egg { void watch_pads(const PadState*) {} }
+uint32_t retrace_count() { return 0; }
+}
+// Chat (hle/chat.h): a controller that types reaches the game neutral; none types here.
+namespace chat { struct PadView { uint16_t button; int8_t stick_x, stick_y, sub_x, sub_y; uint8_t trig_l, trig_r, analog_a, analog_b; int8_t err; };
+ void filter_pads(PadView*, unsigned, uint32_t) {} void neutralize_pads(PadView*, unsigned) {} }
+namespace host {
 ''' + snapshot + '\nvoid input_read_console_devices(PadState out[4]) {\n' + body(window, 'input_read_console_devices') + r'''
 }
 bool window_input_captured() {
