@@ -74,8 +74,8 @@ architectures, and B is 0 on x86-64, whose code is unchanged.
   architecture in `LSArchitecturePriority`.
 
 Checked 2026-11-23 on an M5 with macOS 27, against upstream's 1.0.14 Linux
-release, and again after merging 1.0.19 (2026-11-24) and 1.0.27 (2026-11-25),
-each against its own release, with the same results:
+release, and again after merging 1.0.19 (2026-11-24), 1.0.27 (2026-11-25) and
+1.0.52 (2026-12-02), each against its own release, with the same results:
 - The headless parity scripts (`--fast --vanilla-game --vanilla-only`) give
   identical state digests for that release's library and both Mac builds.
 - Rollback matches between the x86-64 and arm64 apps over loopback
@@ -187,6 +187,36 @@ account.apple.com:
 `--notarize` then submits the app, staples the ticket to it, and does the same
 for the disk image. An ad hoc app copied to another Mac opens only after the
 player allows it under System Settings > Privacy & Security.
+
+### Making a release
+
+The Mac release is built on a Mac, not in GitHub Actions: the build recompiles
+headers from your disc, and the disc can't go to CI. Nothing made from the disc
+goes into the app. Commit and push first, then:
+
+```sh
+python3 port/mac/release_mac.py --iso path/to/melee.iso
+python3 port/mac/release_mac.py --iso <iso> --identity "Developer ID Application: ..." --notarize PROFILE
+```
+
+For arm64, then x86_64, it:
+
+1. Runs `build_all.sh`, so each app matches HEAD.
+2. Copies the app to `build-mac-release/<version>/<arch>/` and signs the copy
+   with `sign_app.py` (hardened, ad hoc unless `--identity` is given).
+3. Zips it as `MeleeUnlocked-<version>-macos-<arch>.zip`.
+4. Unzips the zip again, verifies the signature, and runs the smoke test on that
+   copy with a throwaway home folder.
+
+Then it writes `SHA256SUMS` and `NOTES.md` and creates a **draft** release on the
+`origin` repository, tagged `mac-v<version>`. `--no-upload` stops before the
+release, and `--tag` and `--repo` change where it goes. Look the draft over on
+GitHub and publish it there. While the build is ad hoc, the notes tell players
+how to allow it under Privacy & Security.
+
+The in-app updater knows these asset names (`-macos-arm64.zip`,
+`-macos-x86_64.zip`), but the Mac app has no launcher that checks for updates
+yet, and an update never replaces files inside the signed bundle.
 
 ## Staging agent-test variant
 

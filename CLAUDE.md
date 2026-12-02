@@ -70,7 +70,7 @@ Each build takes a few minutes clean; later runs rebuild only what changed.
   be built with `build_full.py --squad-strike --doubles`. `build_all.sh` does both.
 - Upstream builds the Linux game with GCC 14 (Ubuntu 14.2), and this fork uses GCC 15.2.
   `port/mac/release_parity.py` loads upstream's own Linux release library in the x86-64 host. On
-  1.0.14, 1.0.19 and 1.0.27 it matched both Mac builds exactly on every `parity_*` script that reaches a match.
+  1.0.14, 1.0.19, 1.0.27 and 1.0.52 it matched both Mac builds exactly on every `parity_*` script that reaches a match.
   Not yet verified: the Windows build (MinGW GCC 15.3), and real matchmaking against other platforms.
 - The GameCube adapter (Wii U mode) is read through libusb when `../deps/libusb` exists. This is the
   `MELEE_MAC_GC_ADAPTER` path in `port/runtime/host/gc_adapter.cpp`. Like Dolphin, it needs
@@ -97,6 +97,14 @@ Each build takes a few minutes clean; later runs rebuild only what changed.
   - A double-click on other Macs needs a Developer ID Application certificate and notarization.
     Apple Development certificates don't work for that.
   - Never write inside the bundle at run time: it would break the signature.
+- Releases: `python3 port/mac/release_mac.py --iso <iso>` (port/mac/README.md, "Making a release").
+  - It builds both apps, signs copies, zips them as `MeleeUnlocked-<version>-macos-<arch>.zip`, and
+    smoke-tests the unzipped copies.
+  - Then it creates a **draft** release tagged `mac-v<version>` on `origin`, with the account named by
+    the repo's owner. Never publish it yourself: the owner looks it over and publishes it.
+  - It is built locally, never in CI, because the build reads the disc.
+  - The updater (`port/runtime/host/updater.cpp`) knows the Mac zip names, but the Mac app has no
+    launcher that checks for updates, and an update is never installed inside the bundle.
 
 ## Testing
 
