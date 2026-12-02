@@ -3,6 +3,9 @@
 #include "slippi_agent_lock.h"
 #include "test_env.h"
 #include "yougame_link.h"
+#include "lobby_code.h"
+#include <filesystem>
+#include <fstream>
 #include "yougame_channel.h"
 #include "yougame_signin.h"
 #include "yougame_udp.h"
@@ -26,6 +29,7 @@
 #include "yougame_exit_reason.h"
 #include "yougame_ranked.h"
 #include "yougame_room.h"
+#include "../../app/launcher_room_state.h"
 #include "yougame_room_relay.h"
 #include "yougame_lobby.h"
 #include "yougame_doubles_lobby.h"
@@ -92,6 +96,8 @@ using json = nlohmann::json;
 // was answered: the Online menu backed out of, a character select entered, a search cancelled
 // (yougame::withdraw_ask). Set until the next ask starts.
 static std::atomic<bool> g_yg_ask_left{false};
+// The Friends lobby asks for six seats (Triples) until a room service refuses them once this run (find_match).
+static std::atomic<bool> g_lobby_ask_six{true};
 #ifdef _WIN32
 // YouGame's small window runs its own loop on the asking thread and is topmost, so it stays up over
 // whatever the game moves on to. Its window is kept here as it shows (the header's YG__START_ON_SHOWN
@@ -920,10 +926,12 @@ json bridge(const json& body, int timeout_ms = 15000, const std::function<bool()
     if (update::required(refused)) {
       g_bridge_refusal = "update_required";
       g_bridge_update_text = update::listed_newer(refused, build_version()) ? update::error_text(j)
-                                                                            : update::not_listed_text(build_version());
+                                                                            : update::not_listed_text(build_version(), listed_older_version());
       if ((cancelled && cancelled()) || search_stopped()) throw std::runtime_error("Cancelled");
       if (!search_stopped()) {
-        g_update_notice.refuse();
+        // Owner 11-28: "Update ready" only when YouGame names a newer release; a build YouGame has not listed yet
+        // (it lists releases hours after GitHub) keeps saying exactly that (not_listed_text), never "a new version".
+        if (update::listed_newer(refused, build_version())) g_update_notice.refuse();
         host::log("yougame: update required (current %s)", update::current(refused).c_str());
       }
       throw update::Required();
@@ -1156,7 +1164,10 @@ class Socket {
       closed_ = false;
     }
     close_code_ = 1006; stopping_ = false; heard_at_ = now_ms();
-    reader_ = std::thread([this] { read_loop(); });
+    {
+      std::lock_guard<std::mutex> lock(join_mutex_);
+      reader_ = std::thread([this] { read_loop(); });
+    }
     return true;
   }
   bool send(const json& j) {
@@ -1205,7 +1216,12 @@ class Socket {
       WinHttpWebSocketShutdown(ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
       WinHttpCloseHandle(ws);
     }
-    if (reader_.joinable() && reader_.get_id() != std::this_thread::get_id()) reader_.join();
+    {
+      // Two threads may close one Socket at once (a Lobby side connection did, 11-27): both saw the reader
+      // joinable, and the second join of the same thread threw "no such process", which stopped the game.
+      std::lock_guard<std::mutex> lock(join_mutex_);
+      if (reader_.joinable() && reader_.get_id() != std::this_thread::get_id()) reader_.join();
+    }
     closed_ = true;
     cv_.notify_all();
   }
@@ -1262,6 +1278,7 @@ class Socket {
   std::atomic<uint64_t> heard_at_{0}, relay_heard_at_{0};
   HINTERNET ws_ = nullptr;
   std::thread reader_;
+  std::mutex join_mutex_;   // close() from two threads: one joins reader_, the other waits for it
   std::mutex mutex_, send_mutex_;
   std::condition_variable cv_;
   std::deque<json> queue_;
@@ -1492,10 +1509,19 @@ const char* answered_via(const PunchPeer& p, const sockaddr_in& from) {
   return "other";
 }
 bool punch(SOCKET s, int my_port, std::vector<PunchPeer>& peers, udp::Ingress& ingress, const std::function<bool()>& cancelled) {
-  const uint64_t start = now_ms(), deadline = start + 8000;
+  // Three machines or more (an arena match of the room's setup): each starts when it sees every seat, and those starts
+  // were seconds apart in hidden runs (4 to 12 s), so a pair's 8 s windows missed each other on every retry (couch
+  // doubles, 11-28). Such a match punches for 20 s; two machines keep the 8 s they always had.
+  const uint64_t start = now_ms(), deadline = start + (peers.size() > 1 ? 20000 : 8000);
   ingress.clear(); // STUN's solicited endpoint is never a gameplay/punch peer.
   for (const auto& peer : peers) for (const auto& a : peer.candidates)
     ingress.allow({a.sin_addr.s_addr, ntohs(a.sin_port)});
+  for (const auto& peer : peers) {
+    std::string where;
+    for (const auto& a : peer.candidates) where += (where.empty() ? "" : " ") + addr_string(a);
+    host::log("yougame: punch: I am player %d; player %d at %s", my_port, peer.port, where.c_str());
+  }
+  uint32_t odd_logged = 0;   // a probe that named a player but not its token or address: once per player
   uint64_t next_send = 0, done_at = 0;
   for (;;) {
     const uint64_t now = now_ms();
@@ -1535,6 +1561,12 @@ bool punch(SOCKET s, int my_port, std::vector<PunchPeer>& peers, udp::Ingress& i
     udp::Probe probe;
     if (!udp::probe(buf, size_t(n), probe)) continue;
     for (auto& p : peers) {
+      if (p.port == probe.player && !(odd_logged & (1u << p.port)) &&
+          (probe.token != p.theirs || std::none_of(p.candidates.begin(), p.candidates.end(), [&](const auto& a) { return same_addr(a, from); }))) {
+        odd_logged |= 1u << p.port;
+        host::log("yougame: punch: player %d's probe from %s refused (%s)", p.port, addr_string(from).c_str(),
+                  probe.token != p.theirs ? "another token" : "an address it did not publish");
+      }
       if (p.port != probe.player || probe.token != p.theirs ||
           std::none_of(p.candidates.begin(), p.candidates.end(), [&](const auto& a) { return same_addr(a, from); })) continue;
       if (!p.found) {
@@ -1711,12 +1743,12 @@ void set_status(const std::string& s) {
 using transport::read_roster;
 
 // Each other human's door: the route and newest round trip of their link, once it is up (nothing before).
-std::array<lobby::LinkInfo, lobby::kSeats> lobby_link_info(const lobby::Session& s, const json& roster,
+std::array<lobby::LinkInfo, lobby::kSeatsMax> lobby_link_info(const lobby::Session& s, const json& roster,
                                                            const std::map<std::string, unsigned>& by_conn) {
-  std::array<lobby::LinkInfo, lobby::kSeats> out{};
+  std::array<lobby::LinkInfo, lobby::kSeatsMax> out{};
   const int mine = s.my_seat();
   for (const auto& seat : s.state().seats) {
-    if (seat.kind != lobby::Kind::Human || seat.seat == mine || seat.seat < 0 || seat.seat >= lobby::kSeats) continue;
+    if (seat.kind != lobby::Kind::Human || seat.seat == mine || seat.seat < 0 || seat.seat >= lobby::kSeatsMax) continue;
     std::string conn;
     if (roster.is_array())
       for (const auto& p : roster)
@@ -2059,6 +2091,12 @@ thread_local bool g_lobby_search = false;
 // The Doubles match room this thread's Teams search joins (find_match), empty otherwise. Its transient
 // failures search the room again kMaxTries times in all, then stop on the cap's line.
 thread_local std::string g_doubles_search_room;
+// An update_required answer seen on a room or queue socket: the Update offer only for a newer listed release,
+// otherwise the words for a build YouGame has not listed yet (what fail() then shows).
+void note_update_refusal(const json& refused) {
+  if (update::listed_newer(refused, build_version())) g_update_notice.refuse();
+  else g_bridge_update_text = update::not_listed_text(build_version(), listed_older_version());
+}
 Match fail(const std::string& reason, bool retry = false, bool update_required = false) {
   Match m;
   std::string why = reason;
@@ -2079,7 +2117,11 @@ Match fail(const std::string& reason, bool retry = false, bool update_required =
   if (search_stopped()) return m;
   if (update_required) {
     m.retry = false;
-    set_status(update::kMessage);
+    // "Updating to the latest version" (the CSS's Update ready) only when there is a newer release to get.
+    if (why == update::kMessage && !g_update_notice.available())
+      why = g_bridge_update_text.empty() ? update::not_listed_text(build_version(), listed_older_version()) : g_bridge_update_text;
+    m.error = why;
+    set_status(why);
     return m;
   }
   if (g_friend_search) {
@@ -3351,6 +3393,11 @@ void start() {
   catch (...) {} // A host without resources for hints still starts the game.
   try { game_state_worker().start(game_state_epoch, yg_game_state); }
   catch (...) {} // Without it the button keeps its old fade; the game still starts.
+  // The launcher's bridge alone (extension off): sign in shortly after start, as the app's channel does when it is
+  // up. Only the Source Port's online menu asked before, so Static Recomp under the launcher never signed in and
+  // showed no YouGame rows (owner 12-01: "it needs to work on Static Recomp too"). 3 s: the log file is open by then.
+  if (!g_stdio && !g_channel_allowed && !g_bridge_url.empty() && !g_bridge_token.empty())
+    std::thread([] { std::this_thread::sleep_for(std::chrono::seconds(3)); fetch_identity_now(); }).detach();
 }
 
 void online_match_state(bool open) {
@@ -3674,6 +3721,66 @@ bool coming_soon_build() {
 #endif
 }
 bool available() { return active() || launcher(); }
+namespace {
+std::shared_ptr<Socket> launcher_rendezvous;
+std::thread launcher_rendezvous_pump;
+std::atomic<bool> launcher_rendezvous_stop{false};
+}
+void launcher_room_close() {
+  launcher_rendezvous_stop = true;
+  if (launcher_rendezvous) launcher_rendezvous->close();
+  if (launcher_rendezvous_pump.joinable()) launcher_rendezvous_pump.join();
+  launcher_rendezvous.reset();
+}
+bool launcher_room_plan(const std::string& code, const std::function<std::string(int)>& available,
+                        int& variant, std::string& arena, std::string& error) {
+  launcher_room_close();
+  if (!::launcher::room::valid_code(code)) { error="Invalid launcher room code."; return false; }
+  try {
+    const json ticket = bridge({{"type","mpTicket"},{"room",code},{"players",8},{"mode","mu-launcher"},
+      {"ranked",false},{"lobby",{{"version",1},{"minPlayers",2},{"maxLocalPlayers",1},
+                                  {"compatibility","mu-launcher-room-1"}}}},10000);
+    auto socket=std::make_shared<Socket>();
+    if (!socket->open_session(ticket.value("url",std::string()),ticket.value("ticket",std::string()),code,&error)) return false;
+    ::launcher::room::State room;
+    room.code=code;
+    const uint64_t until=now_ms()+600000;
+    auto flush=[&] { for (const auto& frame:room.out) socket->send(frame); room.out.clear(); };
+    while (!host::exit_requested() && now_ms()<until) {
+      json frame;
+      if (socket->next(frame,100)) {
+        const bool configured=room.receive(frame);
+        if (room.hosting()) { error="The host has left this launcher room."; return false; }
+        if (configured) {
+          error=available(room.variant);
+          room.ready(error.empty(),error);
+          flush();
+          if (!error.empty()) return false;
+        }
+        flush();
+        if (!room.error.empty()) { error=room.error; return false; }
+        if (room.started) {
+          variant=room.variant; arena=room.arena;
+          launcher_rendezvous=socket;
+          launcher_rendezvous_stop=false;
+          launcher_rendezvous_pump=std::thread([socket,room=std::move(room)]() mutable {
+            while (!launcher_rendezvous_stop && !socket->closed()) {
+              json next;
+              if (!socket->next(next,100)) continue;
+              room.receive(next);
+              for (const auto& reply:room.out) socket->send(reply);
+              room.out.clear();
+            }
+          });
+          host::log("launcher room: host started %s", ::launcher::room::variant_name(variant));
+          return true;
+        }
+      } else if (socket->closed()) { error="The launcher room connection ended."; return false; }
+    }
+    error="The host did not start this room.";
+  } catch (const std::exception& e) { error=e.what(); }
+  return false;
+}
 bool session() { return active() || (launcher() && g_launcher_session.load()); }
 bool friends_flow() { return active() || (launcher() && g_channel_up.load()); }
 bool extension_waiting() { return kAppExpected && !kNoApp && g_match_bridge && g_channel_allowed.load() && !g_channel_up.load(); }
@@ -3683,6 +3790,25 @@ std::string build_version() {
 #else
   return "dev";
 #endif
+}
+
+// The launcher's word on which listed release plays YouGame while this one is not listed (hello listedOlder):
+// asked once a session, the first time the words are needed. Empty: listed, no launcher, or not known.
+std::string listed_older_version() {
+  static std::mutex mx;
+  static bool asked = false;
+  static std::string version;
+  std::lock_guard<std::mutex> lock(mx);
+  if (asked) return version;
+  asked = true;
+  if (!launcher()) return version;
+  try {
+    const json hello = bridge({{"type", "hello"}}, 2000);
+    if (hello.count("listedOlder") && hello["listedOlder"].is_object()) version = hello["listedOlder"].value("version", "");
+  } catch (const std::exception& e) {
+    host::log("yougame: the launcher did not say which listed release plays: %s", e.what());
+  }
+  return version;
 }
 
 std::string behind_version_now(bool* can_restart) {
@@ -4314,6 +4440,22 @@ void refresh_identity() {
   std::thread(run_identity_asks).detach();
 }
 
+std::string resolve_typed(const std::string& input, bool* lobby) {
+  const std::string typed = lobby_code::typed_text(input);
+  if (lobby) *lobby = false;
+  if (lobby_code::is_connect_code(typed)) return typed;
+  try {
+    const json answer = bridge(json{{"type", "muResolve"}, {"text", typed}}, 15000);
+    const json r = answer.is_object() && answer.count("code") ? answer : answer.value("result", json::object());
+    const std::string code = r.is_object() ? r.value("code", std::string()) : std::string();
+    if (lobby && r.is_object()) *lobby = r.value("lobby", false);
+    host::log("yougame: \"%s\" %s%s", typed.c_str(), code.empty() ? "matched nobody" : "is ", code.c_str());
+    return code;
+  } catch (const std::exception& e) {
+    host::log("yougame: \"%s\" could not be looked up (%.80s)", typed.c_str(), e.what());
+    return {};
+  }
+}
 Identity identity() {
   {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -4694,10 +4836,10 @@ std::string pick_friend_room(const std::function<bool()>& cancelled, const std::
   }
 }
 
-void lobby_invite(const std::string& room, const std::function<bool()>& cancelled) {
-  host::log("friends lobby: invite picker requested");
+void lobby_invite(const std::string& room, const std::function<bool()>& cancelled, int seats) {
+  host::log("friends lobby: invite picker requested (%d seats)", seats);
   try {
-    const json answer = bridge(friends::lobby_invite(room), friends::kPickerTimeout, cancelled);
+    const json answer = bridge(friends::lobby_invite(room, seats), friends::kPickerTimeout, cancelled);
     const std::string code = answer.is_object() && answer.count("code") ? friends::picker_room(answer) : std::string();
     if (cancelled() || (!code.empty() && code != room)) throw std::runtime_error("Cancelled");
     host::log("friends lobby: invites sent");
@@ -4753,6 +4895,33 @@ void slippi_link(bool linked, const std::string& tag) {
   if (g_stdio) write_line(line);
 }
 
+std::mutex g_df_mutex;
+std::string g_df_file;
+int g_df_off = -1;   // -1 not read yet
+std::atomic<int> g_df_mode{0};
+std::atomic<bool> g_df_close{false};
+void set_doubles_fallback_file(const std::string& path) { std::lock_guard<std::mutex> lk(g_df_mutex); g_df_file = path; g_df_off = -1; }
+bool doubles_fallback_off() {
+  std::lock_guard<std::mutex> lk(g_df_mutex);
+  if (g_df_off < 0) {
+    std::error_code ec;
+    g_df_off = !g_df_file.empty() && std::filesystem::exists(std::filesystem::u8path(g_df_file), ec) ? 1 : 0;
+  }
+  return g_df_off == 1;
+}
+void doubles_fallback_retire(const char* why) {
+  std::lock_guard<std::mutex> lk(g_df_mutex);
+  if (g_df_off == 1) return;
+  g_df_off = 1;
+  if (!g_df_file.empty()) {
+    std::ofstream out(std::filesystem::u8path(g_df_file), std::ios::binary);
+    out << why << "\n";
+  }
+  host::log("doubles: the public 2v2 fallback is off for good (%s)", why);
+}
+int take_doubles_fallback() { return g_df_mode.exchange(0); }
+bool take_doubles_fallback_close() { return g_df_close.exchange(false); }
+
 bool lobby_parked() {
   std::lock_guard<std::mutex> lock(g_mutex);
   return g_parked_lobby != nullptr;
@@ -4795,7 +4964,14 @@ bool prepare_slippi_match(const std::function<bool()>& cancelled, uint64_t epoch
   return true;
 }
 
-Match find_match(const Search& search, const std::function<bool()>& cancel_requested) {
+Match find_match(const Search& search_in, const std::function<bool()>& cancel_requested) {
+  Search search = search_in;
+  search.direct_code = lobby_code::typed_text(search.direct_code);
+  // A name or a lobby's short code typed for Direct (owner 12-01: "enter friend code or YG friend name"): its code.
+  if (!search.friends_lobby && search.mode == 2 && !search.direct_code.empty() && !lobby_code::is_connect_code(search.direct_code)) {
+    const std::string code = resolve_typed(search.direct_code);
+    if (!code.empty()) search.direct_code = code;
+  }
   // Reserve before blocking, or use the generation reserved before the helper was launched.
   if (cancel_requested()) { Match out; out.error = "Cancelled"; return out; }
   const uint64_t epoch = search.epoch ? search.epoch : begin_search(search.friends_lobby);
@@ -4813,14 +4989,14 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
               search.direct_code.empty() ? "none" : "set", search.friend_room.empty() ? "none" : "set");
     return fail(lobby::kSearchRefused);
   }
-  // An arena game: 2 to 4 different fighters (3 only in a free-for-all), found in the arena's own room,
-  // never a code, invite or lobby.
+  // An arena game: 2 to 6 different machines (5 and 6 the Lobby's Teams and free-for-all, owner 11-28), found in the
+  // arena's own room, never a code, invite or lobby.
   const bool arena = !search.arena_fighters.empty();
   if (arena) {
     const auto& f = search.arena_fighters;
     const bool distinct = std::set<std::string>(f.begin(), f.end()).size() == f.size() &&
                           std::none_of(f.begin(), f.end(), [](const std::string& id) { return id.empty(); });
-    if (f.size() < 2 || f.size() > 4 || !distinct || search.friends_lobby || !search.friend_room.empty() ||
+    if (f.size() < 2 || f.size() > 6 || !distinct || search.friends_lobby || !search.friend_room.empty() ||
         !search.direct_code.empty() || search.mode == 0) {
       host::log("arena: search refused (%zu fighters, mode %d)", f.size(), (int)search.mode);
       return fail("The arena could not start this game");
@@ -4939,7 +5115,7 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
   } lobby_search(lobby_match);
   const bool friends_mode = !team_code && !lobby_match && (!search.friend_room.empty());
   const bool direct = search.mode == 2 && !lobby_match && !arena;
-  const int size = arena ? (arena_plan ? 4 : (int)search.arena_fighters.size()) : lobby_match || search.mode == 3 ? 4 : 2;
+  const int size = arena ? (arena_plan ? 4 : (int)std::min<size_t>(search.arena_fighters.size(), 4)) : lobby_match || search.mode == 3 ? 4 : 2;
   const json lobby = {{"version", 1}, {"minPlayers", size}, {"maxLocalPlayers", 1}, {"compatibility", compat}};
   json request = {{"type", "mpTicket"}, {"players", size}, {"mode", size == 4 ? "teams" : "singles"}, {"lobby", lobby}, {"ranked", search.mode == 0}};
 #if MU_SQUAD
@@ -4967,11 +5143,22 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
   }
   // Unranked keeps its two players together for the next game, as Slippi's unranked does.
   if (search.mode == 1) request["afterMatch"] = "stay";
-  if (!friends_mode && direct) request["direct"] = search.direct_code;
+  if (!friends_mode && direct) {
+    // A YouGame name typed instead of the connect code (owner 12-01: "searching for either works"): YouGame's Direct
+    // matches by connect code only, so the name becomes that player's code first (the launcher's players, muResolve).
+    std::string want = search.direct_code;
+    if (!want.empty() && !lobby_code::is_connect_code(want)) {
+      const std::string code = resolve_typed(want);
+      if (code.empty()) return fail("No YouGame player called " + want + ". Type their YouGame name or code (like HERO#461).");
+      host::log("yougame: Direct to %s, typed as the name %s", code.c_str(), want.c_str());
+      want = code;
+    }
+    request["direct"] = want;
+  }
   if (lobby_route) request = json::object();   // set with the ticket below (lobby_hold or lobby_ticket)
   // The queue's ticket admits this player to the match room; a renewal there asks for a match-admission
   // ticket (Teams, teamsLobby 1, 4 players, casual, the same key; no room, party or partySearch).
-  if (doubles_room) request = friends::doubles_match_ticket(lobby_key, search.doubles_match.ranked);
+  if (doubles_room) request = friends::doubles_match_ticket(lobby_key, search.doubles_match.ranked, search.doubles_match.local_partner);
 #ifdef MELEE_DOUBLES
   if (doubles_match) request = doubles::ticket(compat, team_room, 4);
   else
@@ -5086,15 +5273,36 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
       // The host holds a room (the app picks its 12-character code); a guest joins its invite's code.
       // Renewals ask for the same room again, never a new hold.
       // The Doubles home holds a 2-seat teams home (doubles_hold) and its partner joins by code.
+      // Six seats (Triples): asked for first; a refusal asks again as before, and this run keeps to four
+      // (yougame_friends.h lobby_hold). A forced update or a cancel is never retried.
+      const auto six_or_four = [&](const json& six, const json& four, json* sent) -> json {
+        if (g_lobby_ask_six.load()) {
+          try { *sent = six; return ticket_bridge(six, 30000); }
+          catch (const update::Required&) { throw; }
+          catch (const std::exception& e) {
+            if (cancelled() || std::string(e.what()) == "Cancelled") throw;
+            g_lobby_ask_six = false;
+            g_bridge_refusal.clear();
+            host::log("friends lobby: six seats refused (%.100s); asking for the room as before", e.what());
+          }
+        }
+        *sent = four;
+        return ticket_bridge(four, 30000);
+      };
       if (lobby_room.empty()) {
-        ticket = ticket_bridge(doubles_home ? friends::doubles_hold(lobby_key) : friends::lobby_hold(lobby_key), 30000);
+        json sent;
+        ticket = doubles_home ? ticket_bridge(friends::doubles_hold(lobby_key), 30000)
+                              : six_or_four(friends::lobby_hold(lobby_key, true), friends::lobby_hold(lobby_key), &sent);
         const std::string held = ticket.is_object() && ticket.count("room") && ticket["room"].is_string()
                                      ? ticket["room"].get<std::string>() : std::string();
         if (held.empty()) throw std::runtime_error("YouGame did not return a Friends lobby room");
-        request = doubles_home ? friends::doubles_home_ticket(lobby_key, held) : friends::lobby_ticket(lobby_key, held);
-      } else {
-        request = doubles_home ? friends::doubles_home_ticket(lobby_key, lobby_room) : friends::lobby_ticket(lobby_key, lobby_room);
+        request = doubles_home ? friends::doubles_home_ticket(lobby_key, held)
+                               : friends::lobby_ticket(lobby_key, held, sent.value("seats", 0) == friends::kLobbySeatsSix);
+      } else if (doubles_home) {
+        request = friends::doubles_home_ticket(lobby_key, lobby_room);
         ticket = ticket_bridge(request, 30000);
+      } else {
+        ticket = six_or_four(friends::lobby_ticket(lobby_key, lobby_room, true), friends::lobby_ticket(lobby_key, lobby_room), &request);
       }
       std::lock_guard<std::mutex> lock(g_mutex);
       if (!g_search_generation.current(epoch) || cancelled()) throw std::runtime_error("Cancelled");
@@ -5254,7 +5462,7 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
       }
       const auto& refused = update::refusal(m);
       if (update::required(refused)) {
-        g_update_notice.refuse();
+        note_update_refusal(refused);
         host::log("yougame: update required (current %s)", update::current(refused).c_str());
         return fail(update::kMessage, false, true);
       }
@@ -5673,7 +5881,7 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
     if (received) {
       const auto& refused = update::refusal(m);
       if (update::required(refused)) {
-        g_update_notice.refuse();
+        note_update_refusal(refused);
         host::log("yougame: update required (current %s)", update::current(refused).c_str());
         return fail(update::kMessage, false, true);
       }
@@ -5726,6 +5934,12 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
         host::log("doubles: the match ended before it started (%s)", ranked::log_text(t, 32).c_str());
         return fail(lobby::kDoublesEnded);
       }
+      if (doubles_room)
+        for (const auto& p : participants)
+          if (p.is_object() && p.value("localIndex", 0) == 1) {
+            doubles_fallback_retire("YouGame's queue placed a couch pair");
+            break;
+          }
       if (lobby_match) {
         if (!lobby_session && !room->me.empty()) {
           for (const auto& p : participants)
@@ -5837,6 +6051,7 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
           if (links_mode || d.count("token")) {
             cands[from] = links_mode ? transport::candidate(true, d.value("compat", ""), d.value("code", ""), d.value("match", ""), "", "", "") : d;
             if (links_mode && relay_flag(d)) cands[from]["relay"] = true;   // that seat relays: so does the match
+            if (links_mode && d.count("slippi") && d["slippi"].is_string()) cands[from]["slippi"] = d["slippi"];
           }
         }
       }
@@ -5944,8 +6159,9 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
           queue_generation = party.generation;
           try {
             queue_ranked = lobby_session->ranked();
+            const bool couch = lobby_session->owns_local();
             const json queue_request = friends::doubles_queue_ticket(lobby_key, room_code, queue_generation,
-                                                                     lobby_session->owns_local() ? 1 : party.humans, queue_ranked);
+                                                                     couch ? 1 : party.humans, queue_ranked, couch);
             const json qt = ticket_bridge(queue_request, 15000);
             queue_url = qt.value("url", "");
             queue_pass = qt.value("ticket", "");
@@ -5968,7 +6184,7 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
           if (!queue_socket->next(qm, 0)) break;
           const auto& refused = update::refusal(qm);
           if (update::required(refused)) {
-            g_update_notice.refuse();
+            note_update_refusal(refused);
             return fail(update::kMessage, false, true);
           }
           const lobby::QueueMessage news = lobby::queue_message(qm);
@@ -5982,6 +6198,26 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
             queue_socket->close();
             queue_socket.reset();
             lobby_session->cancel();
+          }
+        }
+        {
+          static uint64_t searched_since = 0;   // this home's running search, unranked
+          if (queue_socket && matched_room.empty() && lobby_session->searching() && !queue_ranked) {
+            if (!searched_since) searched_since = now_ms();
+            const bool pair = lobby_session->owns_local();
+            if (!doubles_fallback_off() && now_ms() - searched_since > (pair ? 20000u : 30000u)) {
+              host::log("doubles: no placement in %d s (%s): to a public 2v2 Lobby instead", pair ? 20 : 30,
+                        pair ? "a couch pair, which YouGame's queue counts as one" : "alone");
+              queue_socket->send({{"t", "cancel"}});
+              queue_socket->close();
+              queue_socket.reset();
+              lobby_session->cancel();
+              g_df_mode = pair ? 1 : 2;
+              g_df_close = true;
+              searched_since = 0;
+            }
+          } else {
+            searched_since = 0;
           }
         }
         if (queue_socket && matched_room.empty() && queue_socket->closed()) {
@@ -6013,6 +6249,7 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
           next.doubles_match.room = matched_room;
           next.doubles_match.home = room_code;
           next.doubles_match.ranked = queue_ranked;
+          next.doubles_match.local_partner = lobby_session && lobby_session->owns_local();
           lobby_leave.handed_off = true;
           room->lobby_session = std::move(lobby_session);
           room->lobby_me = lobby_me;
@@ -6045,6 +6282,7 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
           return fail(doubles_room ? lobby::kDoublesUnusable : lobby::kSetupUnusable);
         }
         if (built->machines < 2) return fail(lobby::kCpuOnly);
+        if (!doubles_room) built->rules_x_on = lobby_session->rules_x(&built->rules_x);
         if (built->match_id.empty()) return fail(doubles_room ? lobby::kDoublesUnusable : lobby::kSetupUnusable);
         host::log("%s (%d players, %d CPUs, stage %d)", doubles_room ? "doubles: the match room froze the setup" : "friends lobby: the host started the match",
                   built->humans, built->ports - built->humans, built->stage);
@@ -6055,13 +6293,14 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
     }
     if (lobby_match) lobby_view = lobby_plan ? lobby::match_roster(participants, *lobby_plan) : json::array();
     if (arena && arena_plan) {
-      // Each person by YouGame id at their setup port (the plan's own connection ids are player ids, not the room's).
+      // Each machine by YouGame id at its setup port (the plan's own connection ids are player ids, not the room's;
+      // a couch player's port is their owner's machine, by its connection id).
       arena_view = json::array();
       for (int port = 0; port < arena_plan->ports; ++port) {
         if (arena_plan->port[port].local_index != 0) continue;
         const json* found = nullptr;
         for (const auto& x : participants)
-          if (x.is_object() && x.value("id", "") == arena_plan->port[port].id && x.value("localIndex", 0) == 0) found = &x;
+          if (x.is_object() && x.value("id", "") == arena_plan->port[port].connection_id && x.value("localIndex", 0) == 0) found = &x;
         if (!found) { arena_view = json::array(); break; }
         json seat = *found;
         seat["slot"] = port;
@@ -6115,6 +6354,7 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
         json cand = transport::candidate(links_mode, compat, me.code, my_match_id, lan_addr, external,
                                          links_mode ? "" : hex64(tokens[conn]));
         if (links_mode && relay_self) cand["relay"] = true;
+        if (!search.slippi_code.empty()) cand["slippi"] = search.slippi_code.substr(0, 16);   // the other side's Blocklist
         if (!links_hello) cand["links"] = false;   // no YouGame links here: every seat of this match takes own UDP
         room->socket->send({{"t", "msg"}, {"to", conn}, {"d", std::move(cand)}});
         sent_at[conn] = now_ms();
@@ -6392,9 +6632,12 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
     for (int slot = 0; slot < 4 && slot < (int)room->port_ids.size(); ++slot) room->port_ids[slot] = setup.id[slot];
     room->setup = setup;
   }
+  // A Friends lobby match plays its setup's ports (up to six in a six-seat room), the room's own size aside.
+  // An arena match's setup (Pro AIs, couch players, five or six) plays its own ports; a plain one, one per fighter.
+  const int ports = lobby_match ? lobby_plan->ports : arena_plan ? arena_plan->ports : arena ? (int)search.arena_fighters.size() : size;
   for (auto& p : participants) {
     int seat = p.value("slot", -1);
-    if (seat < 0 || seat >= size) continue;
+    if (seat < 0 || seat >= ports) continue;
     const std::string conn = p.value("connectionId", "");
     Player player;
     player.port = seat + 1;
@@ -6404,6 +6647,11 @@ Match find_match(const Search& search, const std::function<bool()>& cancel_reque
     // In Direct the room admits only the account behind the code we typed: that code is the
     // opponent's. Elsewhere the code is what the opponent sent, shown as theirs.
     player.code = player.local ? me.code : direct && !friends_mode ? search.direct_code : cands[conn].value("code", "");
+    {
+      const auto& c = cands[conn];
+      player.slippi_code = player.local ? search.slippi_code
+                                        : c.is_object() && c.count("slippi") && c["slippi"].is_string() ? c["slippi"].get<std::string>().substr(0, 16) : "";
+    }
     for (auto& peer : peers) if (peer.port == player.port) player.address = addr_string(peer.chosen);
     out.players.push_back(player);
   }
@@ -6508,10 +6756,20 @@ ArenaLink& a = g_arena_link;
 std::string arena_key() {
   const auto& build = slippi::online::local_build();
   const std::string tag = compat_tag_with_test_timer(compat_tag, std::getenv("MELEE_ONLINE_TEST_TIMER"));
-  return lobby::arena_compatibility(room_version(), [&](const std::string& version) {
+  const std::string key = lobby::arena_compatibility(room_version(), [&](const std::string& version) {
     return compatibility_key(version, build.mod_view, build.fingerprint, build.static_engine,
                              slippi::online::ranked_rules_digest(1), tag);
   });
+  // The launcher lists the same public lobbies as the game's Lobbies page (owner 11-29: "same info on all pages"):
+  // it reads the same board, which takes this key. Written beside the game when it changes; nothing private in it.
+  static std::string written;
+  if (!key.empty() && key != written && !build.mod_view) {
+    written = key;
+    std::error_code ec;
+    std::filesystem::create_directories("User", ec);
+    if (FILE* f = std::fopen("User/lobby-board.txt", "wb")) { std::fprintf(f, "%s\n", key.c_str()); std::fclose(f); }
+  }
+  return key;
 }
 // Rooms closes a socket that sends more than 120 messages or 256 KB a second (16 KB a message). The sender
 // stays well inside that: about every 50 ms each connection with something waiting gets one message, from a
@@ -6776,6 +7034,162 @@ int invite_state(std::string* error) {
   if (error) *error = a.invite_error;
   return a.invite;
 }
+
+// ---- side connections (the Lobby, owner 11-27): a door on this player's own code room, a messenger for invites ----
+// Each is one more plain room connection (a ticket for the room, its WebSocket, a ping every 5 s), with only the
+// roster and mu-arena messages read. The arena's own room never moves for them.
+namespace {
+struct Side {
+  std::mutex mutex;
+  uint64_t generation = 0;
+  int state = 0;   // 0 closed, 1 opening, 2 open, -1 failed or ended
+  std::string code, me, error;
+  json roster = json::array();
+  std::deque<std::pair<std::string, std::vector<uint8_t>>> inbox;
+  std::shared_ptr<Socket> socket;
+};
+// 0 the door, 1 the messenger, 2 the board (public Lobbies that need players, owner 11-28).
+Side g_side[3];
+int side_slot(int which) { return which <= 0 ? 0 : which >= 2 ? 2 : 1; }
+const char* side_name(int which) { return which == 2 ? "board" : which ? "messenger" : "door"; }
+// A roster frame: the participants (welcome, join), or a leave's players (the room's leave frame carries the
+// roster as "players").
+void side_roster_from(Side& s, const json& m) {
+  for (const char* key : {"participants", "players"}) {
+    if (!m.count(key) || !m[key].is_array()) continue;
+    bool seats = true;
+    for (const auto& p : m[key]) if (!p.is_object() || !p.count("connectionId")) { seats = false; break; }
+    if (seats) { s.roster = m[key]; return; }
+  }
+}
+void side_thread(int which, std::string code, uint64_t generation) {
+  Side& s = g_side[which];
+  const auto stale = [&s, generation] { std::lock_guard<std::mutex> lock(s.mutex); return s.generation != generation; };
+  const auto fail = [&](const std::string& why) {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.generation != generation) return;
+    s.state = -1; s.error = why;
+    host::log("arena: the %s on %s: %.120s", side_name(which), code.c_str(), why.c_str());
+  };
+  std::shared_ptr<Socket> socket;
+  try {
+    const std::string key = arena_key();
+    if (key.empty()) return fail("no compatibility key");
+    const json ticket = bridge(friends::arena_ticket(key, code), 30000, stale);
+    const std::string url = ticket.value("url", ""), tk = ticket.value("ticket", "");
+    if ((!g_broker && url.empty()) || tk.empty()) return fail("YouGame did not return a ticket");
+    socket = std::make_shared<Socket>();
+    {
+      std::lock_guard<std::mutex> lock(s.mutex);
+      if (s.generation != generation) return;
+      s.socket = socket;
+    }
+    std::string error;
+    if (!socket->open_session(url, tk, code, &error, 10000, stale)) {
+      if (!stale()) fail(error.empty() ? std::string("could not join the room") : error);
+      socket->close();
+      return;
+    }
+    { std::lock_guard<std::mutex> lock(s.mutex); if (s.generation == generation) s.state = 2; }
+    host::log("arena: the %s is open on %s", side_name(which), code.c_str());
+    uint64_t ping = now_ms();
+    while (!stale() && !socket->closed()) {
+      if (now_ms() - ping >= 5000) { socket->send({{"t", "ping"}, {"at", now_ms()}}); ping = now_ms(); }
+      json m;
+      if (!socket->next(m, 200) || !m.is_object()) continue;
+      std::lock_guard<std::mutex> lock(s.mutex);
+      if (s.generation != generation) break;
+      const std::string t = ranked::str(m, "t");
+      if (t == "welcome" && m.count("me") && m["me"].is_string()) s.me = m["me"].get<std::string>();
+      side_roster_from(s, m);
+      if (t != "msg" || !m.count("d") || !m["d"].is_object() || ranked::str(m["d"], "kind") != "mu-arena") continue;
+      std::string bytes;
+      if (!m["d"].count("b") || !m["d"]["b"].is_string() || !room_relay::unb64(m["d"]["b"].get<std::string>(), bytes, kArenaChunk + 64)) continue;
+      const std::string from = ranked::str(m, "from");
+      for (size_t at = 0; at + 2 <= bytes.size() && s.inbox.size() < 256;) {
+        const size_t n = (size_t)(uint8_t)bytes[at] << 8 | (uint8_t)bytes[at + 1];
+        at += 2;
+        if (n == 0 || at + n > bytes.size()) break;
+        s.inbox.emplace_back(from, std::vector<uint8_t>(bytes.begin() + (long)at, bytes.begin() + (long)(at + n)));
+        at += n;
+      }
+    }
+    if (!stale()) fail("the connection ended");
+  } catch (const update::Required&) {
+    fail(update::kMessage);
+  } catch (const std::exception& e) {
+    if (!stale()) fail(e.what());
+  }
+  // Only this thread closes its socket: side_close marks it stale and this loop sees that within 200 ms.
+  if (socket) {
+    if (!socket->closed()) socket->send({{"t", "leave"}});
+    socket->close();
+  }
+}
+}  // namespace
+
+void side_close(int which) {
+  which = side_slot(which);
+  std::shared_ptr<Socket> drop;   // let go after the lock (its destructor takes the relay and arena locks)
+  {
+    std::lock_guard<std::mutex> lock(g_side[which].mutex);
+    Side& s = g_side[which];
+    if (s.state == 0 && !s.socket) return;
+    ++s.generation;   // its thread says leave and closes its own socket (a second closer here raced it)
+    s.state = 0; s.code.clear(); s.me.clear(); s.roster = json::array(); s.inbox.clear();
+    drop = std::move(s.socket);
+  }
+}
+void side_open(int which, const std::string& code) {
+  which = side_slot(which);
+  side_close(which);
+  uint64_t generation;
+  {
+    std::lock_guard<std::mutex> lock(g_side[which].mutex);
+    Side& s = g_side[which];
+    generation = ++s.generation;
+    s.state = 1; s.code = code; s.me.clear(); s.error.clear(); s.roster = json::array(); s.inbox.clear();
+  }
+  std::thread([which, code, generation] { side_thread(which, code, generation); }).detach();
+}
+int side_state(int which) { std::lock_guard<std::mutex> lock(g_side[side_slot(which)].mutex); return g_side[side_slot(which)].state; }
+std::string side_code(int which) { std::lock_guard<std::mutex> lock(g_side[side_slot(which)].mutex); return g_side[side_slot(which)].code; }
+std::string side_me(int which) { std::lock_guard<std::mutex> lock(g_side[side_slot(which)].mutex); return g_side[side_slot(which)].me; }
+std::vector<Seat> side_roster(int which) {
+  std::lock_guard<std::mutex> lock(g_side[side_slot(which)].mutex);
+  std::vector<Seat> out;
+  for (const auto& p : g_side[side_slot(which)].roster) {
+    if (!p.is_object() || p.value("localIndex", 0) != 0) continue;
+    out.push_back({ranked::str(p, "id"), ranked::str(p, "name"), ranked::str(p, "connectionId")});
+  }
+  return out;
+}
+void side_send(int which, const std::string& conn, const std::vector<uint8_t>& bytes) {
+  if (bytes.empty() || bytes.size() + 2 > kArenaChunk) return;
+  std::shared_ptr<Socket> socket;
+  {
+    std::lock_guard<std::mutex> lock(g_side[side_slot(which)].mutex);
+    if (g_side[side_slot(which)].state != 2) return;
+    socket = g_side[side_slot(which)].socket;
+  }
+  if (!socket) return;
+  std::string raw;
+  raw.push_back((char)(bytes.size() >> 8));
+  raw.push_back((char)(bytes.size() & 0xFF));
+  raw.append((const char*)bytes.data(), bytes.size());
+  json m = {{"t", "msg"}, {"d", {{"kind", "mu-arena"}, {"b", room_relay::b64(raw.data(), raw.size())}}}};
+  if (!conn.empty()) m["to"] = conn;
+  socket->send_now(m);
+}
+bool side_pop(int which, std::string* from, std::vector<uint8_t>* bytes) {
+  std::lock_guard<std::mutex> lock(g_side[side_slot(which)].mutex);
+  Side& s = g_side[side_slot(which)];
+  if (s.inbox.empty()) return false;
+  *from = std::move(s.inbox.front().first);
+  *bytes = std::move(s.inbox.front().second);
+  s.inbox.pop_front();
+  return true;
+}
 }  // namespace arena_room
 
 namespace { std::shared_ptr<const lobby::Plan> g_code_plan; }   // set_code_match_plan (guarded by g_mutex)
@@ -6798,6 +7212,28 @@ FriendsLobby friends_lobby() {
   if (!g_room || !g_room->lobby) return out;
   out.open = true;
   out.plan = g_room->lobby;
+  return out;
+}
+
+bool lobby_chat_room(std::string* my_name) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_room || !g_room->lobby_session || g_room->lobby_session->my_seat() < 0) return false;
+  if (my_name) {
+    my_name->clear();
+    const int me = g_room->lobby_session->my_seat();
+    for (const auto& s : g_room->lobby_session->state().seats) if (s.seat == me) *my_name = s.name;
+  }
+  return true;
+}
+void lobby_chat_send(const std::vector<uint8_t>& bytes) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_room && g_room->lobby_session) g_room->lobby_session->send_chat(bytes);
+}
+std::vector<LobbyChatLine> lobby_chat_take() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  std::vector<LobbyChatLine> out;
+  if (!g_room || !g_room->lobby_session) return out;
+  for (auto& l : g_room->lobby_session->take_chat_lines()) out.push_back({std::move(l.id), std::move(l.name), std::move(l.bytes)});
   return out;
 }
 
@@ -6863,7 +7299,7 @@ void game_ended(const GameEnd& end) {
     // (or who quit) last, never left out; the frozen setup echoed (Rooms compares it).
     lobby::Outcome o;
     o.has_placements = end.has_placements;
-    for (int i = 0; i < 4; ++i) o.placements[i] = end.placements[i];
+    for (int i = 0; i < 6; ++i) o.placements[i] = end.placements[i];
     o.winner = end.winner; o.end_method = end.end_method; o.lras = end.lras; o.gone = end.gone;
     json result = lobby::finish_report(*g_room->lobby, o);
     const auto ranking = result.find("ranking");   // never result["ranking"]: that would add a null one

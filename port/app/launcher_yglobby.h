@@ -10,6 +10,7 @@
 #pragma once
 #include <windows.h>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -18,7 +19,10 @@ namespace launcher::yglobby {
 // What YouGame says (or the sample data with lobbypreview=1). build: 0 vanilla, 1 Akaneia 1.0.1, 2 ACE 2.0.1, 3 another mod.
 // main: the character's index (stock icon), -1 when YouGame does not say. rating -1: unranked.
 struct Player { std::wstring name, code; int main = -1; bool in_match = false, friend_ = false; int rating = -1; int build = 0; std::string avatar;
-                int link = 0; };   // 0 not friends, 1 friends, 2 you asked them, 3 they asked you
+                int link = 0;      // 0 not friends, 1 friends, 2 you asked them, 3 they asked you
+                bool you = false;
+                std::wstring party;      // the host code of the public lobby they host (the board), or empty
+                std::wstring searching; };   // "Ranked" etc. while they search (search:<user>), empty otherwise
 struct Room { std::wstring name, host, rules; std::vector<int> members; int mode = 0; int players = 1, size = 2; bool in_game = false; int viewers = 0; int build = 0; std::wstring code; };
 struct Side { int main; std::wstring name; };
 struct Live { std::vector<Side> a, b; int kind = 0; std::wstring what, game; int viewers = 0; int build = 0; std::wstring code; };
@@ -30,6 +34,7 @@ struct Data {
   std::vector<Live> live;
   Player me;
   bool me_known = false;
+  bool me_listed = false;       // YouGame's players list had you in it (your game is open): Online counts you then
   bool players_known = false;   // the list of who is online came (it needs a sign-in, or the YouGame app)
   int me_matches = -1, me_wins = -1, me_losses = -1;   // ranked matches YouGame counted (-1 unknown); wins and losses when known
   std::wstring me_label;                               // YouGame's rank label ("Placements 0/5", "Gold II")
@@ -41,6 +46,7 @@ struct Callbacks {
   std::function<void(int what)> play;    // 0 unranked, 1 ranked, 2 2v2, 3 a public room, 4 a private room: start the game
   std::function<void()> changed;         // a setting the launcher saves (Show Elo) changed
   std::string version;                   // this launcher's version, said in hello to the YouGame app
+  std::function<void()> sign_in;          // the launcher's own YouGame sign-in window (set after init)
 };
 void init(HWND owner, const Callbacks& callbacks);
 void open();    // shows the page over the content column (the launcher sizes the window for page 2)
@@ -62,16 +68,38 @@ void settings_changed();
 enum class CodeSignIn { kOff, kStarting, kWaiting, kSignedIn, kFailed };
 CodeSignIn code_sign_in(std::wstring* user_code_or_reason);   // the code to show while waiting; why, when it failed
 void start_code_sign_in();    // a new code; yougame.co/link opens with it filled in
+std::string code_access_token(bool force);   // the code sign-in's access token, "" when none (launcher_yougame's token session)
 void open_code_link();        // the link again (the code already shown)
 void sign_out_code();
 // A friend request (or accepting theirs) sent to YouGame with the sign-in by code; `done` gets what to tell the
 // player, on another thread. Not signed in: the sign-in starts.
 void friend_action(const std::string& username, bool accept, std::function<void(const std::wstring&)> done);
 void fit();   // the launcher window changed size
+void refresh();
 bool me_pending();   // the YouGame app runs and its answer for you has not come yet   // a lobby setting changed outside the page (the skin): the launcher saves it
+void set_seen_mains(std::map<std::string, int> seen);   // other players' last characters in your replays (lower-case name or code)
+// What you are playing right now (a character 0-25, -1 none), asked by the worker at most every few seconds: shared
+// as playing:<username> in the player-mains world, so everyone's list shows it beside you while you are in a match.
+void set_playing_probe(std::function<int()> probe);
+std::string take_join_lobby();
+// Challenge on a player (owner 12-01: "make a real room and invite the person I'm challenging"): their code from the names
+// the launchers share, then the game starts with this player's lobby open and that player invited (play(7)). False when
+// their code is not known (the lobby still opens; they type its code). take_challenge: the code for play(7).
+bool challenge(const std::string& username, std::wstring* say);
+std::string take_challenge();
+// This player's lobby in the game (User/lobby-now.json, written by the game): the same lobby both launcher looks show.
+struct GameLobby { bool active = false, hosting = false; std::string name, code, short_code, inviting, status; std::vector<std::string> members; };
+GameLobby game_lobby();
+int take_public_want();   // play(6): Create room's kind (1 2v2, 2 3v3, 3 FFA; 0 a private lobby)   // play(5): the host code of the board lobby to join
+void set_sign_in(std::function<void()> f);
+void set_board_file(const std::wstring& path);   // the game User/lobby-board.txt: the key of the public lobbies board
 void set_my_main(int character, bool picked = false);   // main=N in launcher.ini when picked (-1: none); else a guess from your replays
 bool main_picked();
 int my_main();
+// A typed name, lobby short code or creator's name to a YouGame player code; "" when nothing matches.
+// The game bridge may refresh the username directory off the window thread.
+std::string resolve_online_name(const std::string& typed, bool* lobby = nullptr);
+std::string resolve_name(const std::string& typed, bool* lobby = nullptr);   // lobby: a listed lobby's code or creator
 bool pick_main(HWND owner, POINT screen);   // the character menu; true when the pick changed
 
 // For another view of the same lobby (the Brawl Online skin): its data, how the YouGame source is doing
@@ -90,8 +118,18 @@ void draw_badge(HDC dc, int rating, int x, int y, int px);
 // Your own tier (0 Bronze to 5 Challenger, -1 none): YouGame's word for it when it sent one, else from the rating.
 int my_tier(const Data& d);
 void draw_tier_badge(HDC dc, int tier, int x, int y, int px);
-void draw_stock(HDC dc, int main, int x, int y, int px);
+void draw_stock(HDC dc, int main, int x, int y, int px, const std::wstring& name = std::wstring());   // no main: the name's letter
 bool draw_avatar(HDC dc, const std::string& url, int x, int y, int px);   // a round profile picture, once it has loaded
 int tier_of_rating(int rating);   // -1 unranked, 0 bronze .. 5 challenger
+bool is_dev(const Player& p);   // Melee Unlocked's developer account (by YouGame's unique username): a DEV tag beside the name
+// The tag beside a name ("DEV") and its look, or null: by YouGame's unique username, so nobody can take it by
+// naming themselves.
+struct NameTag { const wchar_t* word; int style; COLORREF name = 0; };   // name: the holder's name in that colour (0 the usual)
+const NameTag* tag_of(const Player& p);
+// The tag drawn in r (pixels): its look (animated looks move with the clock; tag_animating() says to repaint).
+void draw_tag(HDC dc, RECT r, const NameTag& tag, HFONT f, COLORREF bg);
+double tag_lead(const NameTag& tag, double h);   // extra width before the word (a heart), in h's units
+bool tag_animating();
+bool tag_beside_badge();   // the tag beside the rank badge (row centre) instead of after the name
 
 }  // namespace launcher::yglobby

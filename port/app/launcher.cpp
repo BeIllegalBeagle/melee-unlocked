@@ -13,6 +13,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <ctime>
 #include <windows.h>
 #include <windowsx.h>
 #include <commdlg.h>
@@ -54,6 +55,7 @@
 #include "launcher_engine.h"
 #include "launcher_lobby.h"
 #include "launcher_yglobby.h"
+#include "launcher_room.h"
 #include "launcher_egg.h"
 #include "launcher_pad.h"
 #include "launcher_melee_assets.h"
@@ -72,6 +74,8 @@
 #include "launcher_crash_text.h"   // with launcher_crash_zip.h; launcher_crash.inl sits inside the namespace below
 #ifndef MELEE_NO_SLIPPI
 #include "slippi_account.h"
+#include "slippi_profile_fetch.h"
+#include <mutex>
 #endif
 // Every message box shows in the player's language (fixed English wording is looked up).
 inline int mu_message_box(HWND owner, const wchar_t* text, const wchar_t* caption, UINT type) {
@@ -123,19 +127,29 @@ const int CX = 212, CW = 486;           // content column
 const int NAV_Y = 152, NAV_H = 34, NAV_GAP = 38;
 
 // Palette. Navy and silver come from the project's own MU mark; the amber accent picks up Bailey.
-const COLORREF C_CONTENT_TOP = RGB(0x17, 0x1F, 0x30), C_CONTENT_BOT = RGB(0x11, 0x18, 0x25);
-const COLORREF C_RAIL_TOP = RGB(0x0B, 0x11, 0x1E), C_RAIL_BOT = RGB(0x13, 0x1B, 0x2C);
-const COLORREF C_DIVIDER = RGB(0x27, 0x31, 0x4A), C_SEP = RGB(0x22, 0x2B, 0x42);
-const COLORREF C_TEXT = RGB(0xE7, 0xEC, 0xF5), C_DIM = RGB(0x8D, 0x9B, 0xB5), C_FAINT = RGB(0x66, 0x74, 0x8E);
-const COLORREF C_FIELD = RGB(0x0E, 0x15, 0x22), C_FIELD_BORDER = RGB(0x2B, 0x36, 0x52);
+#define C_CONTENT_TOP launcher::theme::surface(RGB(0x17, 0x1F, 0x30))
+#define C_CONTENT_BOT launcher::theme::surface(RGB(0x11, 0x18, 0x25))
+#define C_RAIL_TOP launcher::theme::surface(RGB(0x0B, 0x11, 0x1E))
+#define C_RAIL_BOT launcher::theme::surface(RGB(0x13, 0x1B, 0x2C))
+#define C_DIVIDER launcher::theme::surface(RGB(0x27, 0x31, 0x4A))
+#define C_SEP launcher::theme::surface(RGB(0x22, 0x2B, 0x42))
+const COLORREF C_TEXT = RGB(0xE7, 0xEC, 0xF5);
+#define C_DIM launcher::theme::surface(RGB(0x8D, 0x9B, 0xB5))
+#define C_FAINT launcher::theme::surface(RGB(0x66, 0x74, 0x8E))
+#define C_FIELD launcher::theme::surface(RGB(0x0E, 0x15, 0x22))
+#define C_FIELD_BORDER launcher::theme::surface(RGB(0x2B, 0x36, 0x52))
 // The accent (selected page bar, focus rings, the Build page's active border) is the same purple as
 // the PLAY button rather than Bailey's amber: two different highlight colours on one page read as
 // two different meanings, and PLAY is the one the eye is meant to land on.
 #define C_ACC_HI launcher::theme::top()
 #define C_ACC_LO launcher::theme::bottom()
-const COLORREF C_BTN = RGB(0x21, 0x2B, 0x42), C_BTN_BORDER = RGB(0x35, 0x41, 0x5F), C_BTN_DOWN = RGB(0x18, 0x21, 0x34);
-const COLORREF C_NAV_ON = RGB(0x1F, 0x2A, 0x40), C_NAV_HOT = RGB(0x18, 0x21, 0x34);
-const COLORREF C_LOG_BG = RGB(0x0A, 0x0F, 0x1A), C_LOG_TEXT = RGB(0x9F, 0xB4, 0xCE);
+#define C_BTN launcher::theme::surface(RGB(0x21, 0x2B, 0x42))
+#define C_BTN_BORDER launcher::theme::surface(RGB(0x35, 0x41, 0x5F))
+#define C_BTN_DOWN launcher::theme::surface(RGB(0x18, 0x21, 0x34))
+#define C_NAV_ON launcher::theme::surface(RGB(0x1F, 0x2A, 0x40))
+#define C_NAV_HOT launcher::theme::surface(RGB(0x18, 0x21, 0x34))
+#define C_LOG_BG launcher::theme::surface(RGB(0x0A, 0x0F, 0x1A))
+#define C_LOG_TEXT launcher::theme::surface(RGB(0x9F, 0xB4, 0xCE))
 #define C_PLAY_TEXT launcher::theme::on_accent()
 // The PLAY button: a saturated purple gradient, as bold as the amber it replaced.
 #define C_PLAY_HI launcher::theme::top()
@@ -152,12 +166,13 @@ HICON g_mark = nullptr;          // IDI_MELEE_MARK, the wordmark drawn at the to
 HBRUSH g_br_field, g_br_log;
 bool brawl_pages(); COLORREF bo(COLORREF c);
 HBRUSH field_brush() {
-  if (!brawl_pages()) return g_br_field;
-  static HBRUSH b = nullptr; static COLORREF c = 0; const COLORREF want = bo(C_FIELD);
+  // Kept in step with the colour (the Melee look's Background choice changes C_FIELD while the launcher runs).
+  static HBRUSH b = nullptr; static COLORREF c = 0; const COLORREF want = brawl_pages() ? bo(C_FIELD) : C_FIELD;
   if (!b || c != want) { if (b) DeleteObject(b); b = CreateSolidBrush(want); c = want; }
   return b;
 }
 HBITMAP g_dog = nullptr;         // Bailey cut out of her white plate, 32bpp premultiplied
+HBITMAP g_dog_fit = nullptr, g_dog_fit_of = nullptr; int g_dog_fit_w = 0, g_dog_fit_h = 0;   // the rail copy at its drawn size
 int g_dog_w = 0, g_dog_h = 0;
 RECT g_dog_rect{};              // where she was last drawn: clicking her changes the picture
 bool g_dog_hot = false;
@@ -175,6 +190,33 @@ namespace mod_manager { std::string summary(); void test_get();
 void start_game();
 std::string static_recomp_exe();
 std::string g_lobby_launch_args;
+std::string g_open_mode_args;   // meleeunlocked://play/<mode>: " --open-mode <mode>" for the next start only
+// meleeunlocked:// opens this launcher (HKCU only, no admin; rewritten at each start so it follows a moved folder).
+void register_link_scheme(const std::wstring& exe) {
+  HKEY key{};
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\meleeunlocked", 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) != ERROR_SUCCESS) return;
+  const std::wstring name = L"URL:Melee Unlocked";
+  RegSetValueExW(key, nullptr, 0, REG_SZ, (const BYTE*)name.c_str(), (DWORD)((name.size() + 1) * sizeof(wchar_t)));
+  RegSetValueExW(key, L"URL Protocol", 0, REG_SZ, (const BYTE*)L"", sizeof(wchar_t));
+  HKEY cmd{};
+  if (RegCreateKeyExW(key, L"shell\\open\\command", 0, nullptr, 0, KEY_WRITE, nullptr, &cmd, nullptr) == ERROR_SUCCESS) {
+    const std::wstring line = L"\"" + exe + L"\" \"%1\"";
+    RegSetValueExW(cmd, nullptr, 0, REG_SZ, (const BYTE*)line.c_str(), (DWORD)((line.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(cmd);
+  }
+  RegCloseKey(key);
+}
+// "meleeunlocked://play/ranked" (quoted or not) -> "ranked"; empty for anything else.
+std::string link_play_mode(const std::wstring& cmdline) {
+  std::string s;
+  for (wchar_t w : cmdline) s += w < 0x80 ? (char)std::tolower((int)w) : '?';   // the link is ASCII; anything else never matches
+  const size_t at = s.find("meleeunlocked://play/");
+  if (at == std::string::npos) return {};
+  std::string mode = s.substr(at + 21);
+  mode = mode.substr(0, mode.find_first_of("\" /?&"));
+  for (const char* k : {"ranked", "unranked", "doubles", "ranked-doubles", "friends"}) if (mode == k) return mode;
+  return {};
+}
 bool g_lobby_game_active = false;
 bool g_lobby_game_p2p = false;   // that lobby game is a P2P Direct match (the launcher that also starts Slippi Direct)
 launcher::lobby::Prefs g_lobby_prefs;   // launcher.ini lobbyopen / lobbyiso / lobbyisoname
@@ -197,6 +239,7 @@ launcher::VanillaChoice g_vanilla;
 bool g_install_requested = false;
 bool g_warm_cache_on_play = false;
 bool g_dlss5_asked = false;   // launcher.ini dlss5asked=1: the DLSS 5 download was offered once already
+ULONGLONG g_start_pressed_until = 0;   // a Play press darkens the buttons until then (or until the game runs)
 bool g_launch_after_compat = false;   // a start waits for the build for this processor (compat_build_download)
 std::filesystem::path g_replay_after_compat;
 int g_replay_after_compat_place = 0, g_replay_after_compat_count = 0;
@@ -213,6 +256,9 @@ bool g_replay_hide_short = false;
 std::string g_slippi_line, g_version_line;
 COLORREF g_version_dot = C_FAINT;
 std::atomic<bool> g_building{false}, g_playing{false};
+// Install new releases without asking (launcher.ini autoupdate=1). Off by default (owner 11-28: an option, never forced):
+// the versions menu and the update prompt's checkbox turn it on. Never while a game runs.
+bool g_auto_update = false;
 bool g_slippi_missing = false;
 int g_tab = 0, g_nav_hot = -1;
 int g_seg_hot = -1;              // the GAME BUILD segment under the mouse, when a click would pick it
@@ -233,6 +279,54 @@ bool safe_version_folder(const std::string& s) {
   return true;
 }
 std::string active_dir() { return g_active_version.empty() ? g_dir : g_dir + "\\Versions\\" + g_active_version; }
+
+// A Play link while this install's game is already open (1.0.51, a player: "the launcher opened a new instance"):
+// that game's window (never the Settings window, the same program titled "... settings"), else nullptr.
+HWND running_game_window() {
+  struct Find { std::wstring dir; HWND w = nullptr; } f{widen(active_dir()), nullptr};
+  EnumWindows([](HWND w, LPARAM lp) -> BOOL {
+    auto& f = *(Find*)lp;
+    if (!IsWindowVisible(w) || GetWindow(w, GW_OWNER)) return TRUE;
+    wchar_t cls[32] = {}, title[96] = {};
+    GetClassNameW(w, cls, 31); GetWindowTextW(w, title, 95);
+    if (wcscmp(cls, L"MeleePortWindow") != 0) return TRUE;
+    const size_t tl = wcslen(title);
+    if (tl >= 8 && _wcsicmp(title + tl - 8, L"settings") == 0) return TRUE;
+    DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return TRUE;
+    wchar_t path[MAX_PATH] = {}; DWORD n = MAX_PATH;
+    bool here = false;
+    if (QueryFullProcessImageNameW(h, 0, path, &n)) {
+      std::wstring dir(path);
+      const size_t slash = dir.find_last_of(L"\\/");
+      dir = slash == std::wstring::npos ? std::wstring() : dir.substr(0, slash);
+      here = _wcsicmp(dir.c_str(), f.dir.c_str()) == 0;
+    }
+    CloseHandle(h);
+    if (here) { f.w = w; return FALSE; }
+    return TRUE;
+  }, (LPARAM)&f);
+  return f.w;
+}
+// Hands the link to that game (it reads User/open-request.json once a second) and brings its window forward.
+void log_line(const char* fmt, ...);
+bool hand_link_to_running_game(const std::string& mode, int character) {
+  HWND game = running_game_window();
+  if (!game) return false;
+  const std::string dir = active_dir() + "\\User";
+  CreateDirectoryA(dir.c_str(), nullptr);
+  const std::string tmp = dir + "\\open-request.json.tmp", path = dir + "\\open-request.json";
+  FILE* f = std::fopen(tmp.c_str(), "wb");
+  if (!f) return false;
+  std::fprintf(f, "{\"mode\":\"%s\",\"char\":%d,\"at\":%lld}\n", mode.c_str(), character, (long long)std::time(nullptr));
+  std::fclose(f);
+  if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return false;
+  if (IsIconic(game)) ShowWindow(game, SW_RESTORE);
+  SetForegroundWindow(game);   // this launcher was just started by the click, so Windows lets it hand the front over
+  log_line("link: %s handed to the game already open (no second game)", mode.c_str());
+  return true;
+}
 
 // A layout rectangle in pixels.
 RECT LR(int x, int y, int w, int h) { RECT r{S(x), S(y), S(x + w), S(y + h)}; return r; }
@@ -302,6 +396,7 @@ bool source_available();   // below: the Source Port is installed beside the lau
 bool recomp_available();   // below: the Static Recomp is there to start
 
 void load_ini() {
+  std::string saved_launcher_version;
   {
     std::ifstream f(ini_path());
     // A fresh install (no launcher.ini yet) starts on the Source Port when it is installed. An older
@@ -317,8 +412,15 @@ void load_ini() {
       if (line.rfind("cpubuild=", 0) == 0) {
         const int v = std::atoi(line.c_str() + 9);
         if (v >= CPU_AUTO && v <= CPU_COMPAT) g_cpu_build = v;
-      } else if (line.rfind("activeversion=", 0) == 0 && safe_version_folder(line.substr(14))) g_active_version = line.substr(14);
+      } else if (line.rfind("activeversion=", 0) == 0 && safe_version_folder(line.substr(14))) {
+        g_active_version = line.substr(14);
+        // 0.9.220 as the active copy only ever came from the YouGame panel removed in 1.0.48 (a stale tag, never
+        // the player's own pick): back to this install, which YouGame lists.
+        if (g_active_version.rfind("0.9.220", 0) == 0) g_active_version.clear();
+      }
       else if (line == "warmcache=1") g_warm_cache_on_play = true;
+      else if (line == "autoupdate=1") g_auto_update = true;
+      else if (line.rfind("selectionlauncher=", 0) == 0) saved_launcher_version = line.substr(18);
       else if (line.rfind("notesseen=", 0) == 0) g_notes_seen = line.substr(10);
       else if (line == "dlss5asked=1") g_dlss5_asked = true;
       else if (line == "replayasplayed=1") g_replay_as_played = true;
@@ -331,15 +433,23 @@ void load_ini() {
       else if (line == "lobbypreview=1") launcher::yglobby::set_preview(true);
       else if (line == "lobbyelo=1") launcher::yglobby::set_elo(true);
       else if (line.rfind("look=", 0) == 0) launcher::melee_look::set_look(std::atoi(line.c_str() + 5));
-      else if (line.rfind("skinsize=", 0) == 0) { int w = 0, h = 0; if (std::sscanf(line.c_str() + 9, "%d,%d", &w, &h) == 2 && w >= 980 && h >= 560 && w <= 8000 && h <= 5000) { g_skin_w = w; g_skin_h = h; } }
+      else if (line.rfind("pointer=", 0) == 0) launcher::melee_look::set_pointer(std::atoi(line.c_str() + 8), launcher::melee_look::pointer_left());
+      else if (line == "pointer_left=1") launcher::melee_look::set_pointer(launcher::melee_look::pointer(), true);
+      else if (line.rfind("skinsize=", 0) == 0) { int w = 0, h = 0; if (std::sscanf(line.c_str() + 9, "%d,%d", &w, &h) == 2 && w >= 948 && h >= 420 && w <= 8000 && h <= 5000) { g_skin_w = w; g_skin_h = h; } }
       else if (line.rfind("lobbyiso=", 0) == 0) g_lobby_prefs.custom_iso = line.substr(9);
       else if (line.rfind("lobbyisoname=", 0) == 0) g_lobby_prefs.custom_name = line.substr(13);
       else if (line.rfind("skincolor=#",0)==0 && line.size()==17) { const unsigned v=std::strtoul(line.c_str()+11,nullptr,16); g_skin_color=RGB((v>>16)&255,(v>>8)&255,v&255); }
+      else if (line == "tintall=0" || line == "tintall=2") launcher::theme::tint_all = line.back() - '0';
       else if (line.rfind("accent=#",0)==0 && line.size()==14) {
         unsigned value=0; if(std::sscanf(line.c_str()+8,"%6x",&value)==1)
           launcher::theme::accent=RGB((value>>16)&255,(value>>8)&255,value&255);
       }
     }
+  }
+  if (!g_active_version.empty() && launcher::reset_saved_version(saved_launcher_version, MELEE_PORT_VERSION, g_auto_update)) {
+    log_line("version: cleared saved selection %s (saved launcher %s, current %s, auto-update %s)",
+             g_active_version.c_str(), saved_launcher_version.c_str(), MELEE_PORT_VERSION, g_auto_update ? "on" : "off");
+    g_active_version.clear();
   }
   if (!g_active_version.empty() &&
       (!file_exists(active_dir() + "\\Sys\\codehandler.bin") ||
@@ -362,8 +472,10 @@ void save_ini() {
   {
     std::ofstream f(ini_path());
     f << "iso=" << g_iso << "\n";
+    f << "selectionlauncher=" << MELEE_PORT_VERSION << "\n";
     if (!g_active_version.empty()) f << "activeversion=" << g_active_version << "\n";
     if (g_warm_cache_on_play) f << "warmcache=1\n";
+    if (g_auto_update) f << "autoupdate=1\n";
     if (!g_notes_seen.empty()) f << "notesseen=" << g_notes_seen << "\n";
     if (g_dlss5_asked) f << "dlss5asked=1\n";
     if (g_replay_as_played) f << "replayasplayed=1\n";
@@ -375,6 +487,8 @@ void save_ini() {
     if (launcher::yglobby::preview()) f << "lobbypreview=1\n";
     if (launcher::yglobby::elo()) f << "lobbyelo=1\n";
     f << "look=" << launcher::melee_look::look() << "\n";
+    f << "pointer=" << launcher::melee_look::pointer() << "\n";
+    if (launcher::melee_look::pointer_left()) f << "pointer_left=1\n";
     if (g_skin_w) f << "skinsize=" << g_skin_w << "," << g_skin_h << "\n";
     // Kept so that browsing for a disc does not silently undo a hand-set override.
     if (g_cpu_build != CPU_AUTO) f << "cpubuild=" << g_cpu_build << "\n";
@@ -389,6 +503,7 @@ void save_ini() {
     { char sc[24]; std::snprintf(sc,sizeof sc,"skincolor=#%02X%02X%02X",GetRValue(g_skin_color),GetGValue(g_skin_color),GetBValue(g_skin_color)); f << sc << "\n"; }
     char color[16]; std::snprintf(color,sizeof color,"accent=#%02X%02X%02X",GetRValue(launcher::theme::accent),GetGValue(launcher::theme::accent),GetBValue(launcher::theme::accent));
     f << color << "\n";
+    if (launcher::theme::tint_all != launcher::theme::kMyColor) f << "tintall=" << launcher::theme::tint_all << "\n";
   }
   const std::string shared = shared_ini_path();
   if (!shared.empty()) { std::ofstream f(shared); f << "iso=" << g_iso << "\n"; }
@@ -409,11 +524,46 @@ bool verify_iso(const std::string& path, std::string* why) {
 
 // Use the game's account discovery and credential checks so this line reflects a usable login.
 #ifndef MELEE_NO_SLIPPI
+// The account's current name and code from Slippi's server, once per launch and account (GitHub #139:
+// user.json keeps the name from the last Slippi Launcher login; Slippi Dolphin and the game show the
+// server's). The line shows user.json's until the answer comes, then the server's.
+std::mutex g_slippi_fresh_mutex;
+std::string g_slippi_fresh_uid, g_slippi_fresh_name, g_slippi_fresh_code;
+bool g_slippi_fresh_asked = false;
+const UINT WM_APP_SLIPPI_PROFILE = WM_APP + 80;
+void slippi_profile_refresh(const std::string& uid) {
+  {
+    std::lock_guard<std::mutex> lock(g_slippi_fresh_mutex);
+    if (uid.empty() || (g_slippi_fresh_asked && g_slippi_fresh_uid == uid)) return;
+    g_slippi_fresh_asked = true;
+    g_slippi_fresh_uid = uid;
+    g_slippi_fresh_name.clear();
+    g_slippi_fresh_code.clear();
+  }
+  std::thread([uid] {
+    std::string name, code;
+    if (!launcher::slippi_profile::fetch(uid, &name, &code)) return;
+    {
+      std::lock_guard<std::mutex> lock(g_slippi_fresh_mutex);
+      if (g_slippi_fresh_uid != uid) return;
+      g_slippi_fresh_name = name;
+      g_slippi_fresh_code = code;
+    }
+    if (g_main) PostMessageW(g_main, WM_APP_SLIPPI_PROFILE, 0, 0);
+  }).detach();
+}
 std::string slippi_account_line() {
   if (auto profile = slippi::account::resolve(std::filesystem::path(g_dir) / "User" / "Slippi")) {
     auto name = slippi::account::text(profile.data, "displayName");
+    auto code = slippi::account::text(profile.data, "connectCode");
+    const auto uid = slippi::account::text(profile.data, "uid");
+    slippi_profile_refresh(uid);
+    {
+      std::lock_guard<std::mutex> lock(g_slippi_fresh_mutex);
+      if (g_slippi_fresh_uid == uid && !g_slippi_fresh_name.empty()) name = g_slippi_fresh_name;
+      if (g_slippi_fresh_uid == uid && !g_slippi_fresh_code.empty()) code = g_slippi_fresh_code;
+    }
     if (name.empty()) name = "?";
-    const auto code = slippi::account::text(profile.data, "connectCode");
     launcher::lobby::set_account(name, code);
     return "Slippi account: " + name + " (" + code + ")";
   }
@@ -502,6 +652,16 @@ std::string source_exe_dir() {
   return launcher::source_exe_dir(in);
 }
 bool source_available() { return !source_exe_dir().empty(); }
+// The current install's Source Port file that is gone (an antivirus that moved it, an update that could not replace
+// it: 11-29 report "source port isn't installed anymore"), or "" when it is there or an older copy is picked.
+std::string source_missing_file() {
+  if (!g_active_version.empty() || source_available()) return std::string();
+  const std::string d = active_dir();
+  if (!file_exists(d + "\\melee_source.exe")) return "melee_source.exe";
+  if (!file_exists(d + "\\melee_game.dll")) return "melee_game.dll";
+  return std::string();
+}
+void offer_source_repair();
 // melee_port.exe (or its compatibility build) in the game folder, or a source checkout that builds it.
 bool recomp_available() {
   return file_exists(active_dir() + "\\melee_port.exe") || file_exists(active_dir() + "\\melee_port_compat.exe") ||
@@ -509,12 +669,22 @@ bool recomp_available() {
 }
 
 // A processor without AVX2 (or the compatibility build picked by hand) gets the _compat programs.
+std::string exe_version(const std::string& path);   // below
+// A compatibility build is used only when it is this release's: an older one left in the folder by an update that did
+// not ship one (owner 11-30, Bud: a 1.0.48 launcher's Settings came up without 1.0.48's Voice chat) is passed over for
+// this release's own program. A version picked under Versions runs its own folder's files as they are.
+bool compat_current(const std::string& path) {
+  if (!file_exists(path)) return false;
+  if (!g_active_version.empty() || std::string(MELEE_PORT_VERSION) == "dev") return true;
+  const std::string v = exe_version(path);
+  return v.empty() || v == MELEE_PORT_VERSION;
+}
 bool wants_compat_build() { return g_cpu_build == CPU_COMPAT || (g_cpu_build == CPU_AUTO && !cpu_has_avx2()); }
 // The Source Port program in `dir` for this processor: every start (Play, replays, mods) goes
 // through here. Replays started melee_source.exe on any processor, so a player without AVX2 still
 // got the AVX2 message there after Play was fixed (0.9.96 report).
 std::string source_exe_in(const std::string& dir) {
-  if (wants_compat_build() && file_exists(dir + "\\melee_source_compat.exe")) return dir + "\\melee_source_compat.exe";
+  if (wants_compat_build() && compat_current(dir + "\\melee_source_compat.exe")) return dir + "\\melee_source_compat.exe";
   return dir + "\\melee_source.exe";
 }
 
@@ -527,9 +697,9 @@ std::string game_exe() {
     // The Windows Source Port is AVX2 only: on an older processor it refuses to start with an
     // AVX2 message (an i7 3770K player, 0.9.86). Its compatibility build when one ships, else the
     // Static Recomp compatibility build below, which does run there.
-    if (!d.empty() && old_cpu && file_exists(d + "\\melee_source_compat.exe"))
+    if (!d.empty() && old_cpu && compat_current(d + "\\melee_source_compat.exe"))
       return d + "\\melee_source_compat.exe";
-    if (!d.empty() && !(old_cpu && file_exists(active_dir() + "\\melee_port_compat.exe")))
+    if (!d.empty() && !(old_cpu && compat_current(active_dir() + "\\melee_port_compat.exe")))
       return d + "\\melee_source.exe";
   }
 #ifdef MELEE_NO_SLIPPI
@@ -542,7 +712,7 @@ std::string game_exe() {
   const bool want_compat = old_cpu;
   const std::string stem = "melee_port";
   const std::string dir = active_dir();
-  if (want_compat && file_exists(dir + "\\" + stem + "_compat.exe"))
+  if (want_compat && compat_current(dir + "\\" + stem + "_compat.exe"))
     return dir + "\\" + stem + "_compat.exe";
   if (file_exists(dir + "\\" + stem + ".exe")) return dir + "\\" + stem + ".exe";
   if (!g_active_version.empty()) return dir + "\\" + stem + ".exe";
@@ -572,11 +742,57 @@ std::string unsaved_replay_dir() {
 // The folder replays are saved in: the player's choice (Replays page, "Replay folder"), else Replays
 // next to the launcher.
 std::string replay_folder() { return g_replay_folder.empty() ? g_dir + "\\Replays" : g_replay_folder; }
+// What you are playing right now (owner 11-29: the character they are playing now, not only their last one): a
+// match being recorded is a .slp written in the last 20 s, in the replay folder (or a month folder in it) or the
+// unsaved one. Your port is the one with your Slippi or YouGame code; an offline match without codes, port 1.
+// -1 when nothing is being played. Asked by the YouGame list's worker every 10 s.
+int playing_now_character() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const auto now = fs::file_time_type::clock::now();
+  fs::path best; fs::file_time_type best_t{};
+  auto look = [&](const fs::path& dir, int depth, auto& self) -> void {
+    for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+      std::error_code e2;
+      if (it->is_directory(e2)) {   // a folder's time moves when a file is made in it: only recent ones are looked in
+        if (depth < 1 && now - it->last_write_time(e2) < std::chrono::minutes(30)) self(it->path(), depth + 1, self);
+        continue;
+      }
+      if (it->path().extension() != L".slp") continue;
+      const auto t = fs::last_write_time(it->path(), e2);   // the file's own time (a listing's lags while it grows)
+      if (!e2 && now - t < std::chrono::seconds(20) && t > best_t) { best = it->path(); best_t = t; }
+    }
+  };
+  look(fs::path(widen(replay_folder())), 0, look);
+  look(fs::path(widen(unsaved_replay_dir())), 0, look);
+  if (best.empty()) return -1;
+  const auto info = launcher::replay::inspect(best);
+  if (!info.valid) return -1;
+  auto upper = [](std::string s) { for (char& c : s) c = (char)std::toupper((unsigned char)c); return s; };
+  std::string slippi_code;
+  if (const size_t a = g_slippi_line.rfind('('), b = g_slippi_line.rfind(')'); a != std::string::npos && b != std::string::npos && b > a)
+    slippi_code = upper(g_slippi_line.substr(a + 1, b - a - 1));
+  const std::string yg_code = upper(launcher::yougame::account().code);
+  for (const auto& pl : info.players)
+    if (!pl.code.empty() && (upper(pl.code) == slippi_code || upper(pl.code) == yg_code))
+      return pl.character >= 0 && pl.character <= 25 ? pl.character : -1;
+  for (const auto& pl : info.players)
+    if (pl.port == 1 && pl.code.empty()) return pl.character >= 0 && pl.character <= 25 ? pl.character : -1;
+  return -1;
+}
 // Your main for the lobby card, until you pick one: in your newest 300 replays, the player in the most of them (you)
 // and the character they played most. Needs 5 games under one name or code.
+// Also every other player's last character in those replays, by name and by code: the player list shows it for
+// someone with no icon set (owner 11-29: "their last played one").
 void guess_main_from_replays() {
-  if (launcher::yglobby::main_picked()) return;
-  std::thread([folder = replay_folder()] {
+  // Your own Slippi connect code ("Slippi account: Name (ABC#123)"): with it one game is enough to know which port
+  // was you (owner 11-29: other players' icons never showed; their launchers waited for 5 games and shared nothing).
+  std::string own;
+  { const size_t a = g_slippi_line.rfind('('), b = g_slippi_line.rfind(')'); if (!g_slippi_missing && a != std::string::npos && b > a + 1) own = g_slippi_line.substr(a + 1, b - a - 1); }
+  // Or the YouGame account's code (owner 12-01: players with no Slippi account had no icon at all): the port with
+  // either code in the newest replay is you.
+  const std::string yg_own = launcher::yougame::account().code;
+  std::thread([folder = replay_folder(), own, yg_own] {
     namespace fs = std::filesystem; std::error_code ec;
     std::vector<std::pair<fs::file_time_type, fs::path>> files;
     for (fs::recursive_directory_iterator it(fs::path(widen(folder)), fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
@@ -586,20 +802,32 @@ void guess_main_from_replays() {
     }
     std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
     if (files.size() > 300) files.resize(300);
-    std::map<std::string, std::map<int, int>> used; std::map<std::string, int> games;
+    std::map<std::string, std::map<int, int>> used; std::map<std::string, int> games, latest;   // latest: newest game's character
+    std::map<std::string, int> seen;   // lower-case name or code -> that player's character in their newest game here
+    auto lower = [](std::string s) { for (char& c : s) c = (char)std::tolower((unsigned char)c); return s; };
     for (const auto& f : files) {
       const auto info = launcher::replay::inspect(f.second); if (!info.valid) continue;
       for (const auto& pl : info.players) {
+        if (pl.character >= 0 && pl.character <= 25) {
+          if (!pl.name.empty()) seen.emplace(lower(pl.name), pl.character);
+          if (!pl.code.empty()) seen.emplace(lower(pl.code), pl.character);
+        }
         const std::string id = pl.code;   // a connect code: a real player (local games name ports "Player 1")
         if (id.empty() || pl.character < 0 || pl.character > 25) continue;
-        ++games[id]; ++used[id][pl.character];
+        ++games[id]; ++used[id][pl.character]; latest.emplace(id, pl.character);   // files go newest first
       }
     }
+    launcher::yglobby::set_seen_mains(std::move(seen));
     std::string you; int most = 0;
-    for (const auto& g : games) if (g.second > most) { most = g.second; you = g.first; }
-    if (most < 5) return;
-    int best = -1, times = 0;
-    for (const auto& c : used[you]) if (c.second > times) { times = c.second; best = c.first; }
+    for (const std::string& code : {own, yg_own})
+      if (you.empty() && !code.empty()) for (const auto& g : games) if (lower(g.first) == lower(code)) { you = g.first; most = g.second; }
+    if (you.empty()) {   // no code known (or not in these replays): the player in the most of them, 5 games at least
+      for (const auto& g : games) if (g.second > most) { most = g.second; you = g.first; }
+      if (most < 5) return;
+    }
+    log_line("mains: your last character from replays %d (%s, %d games)", latest.count(you) ? latest[you] : -1, (lower(you) == lower(own) || lower(you) == lower(yg_own)) ? "your code" : "most played", most);
+    // The character you played last (owner 11-29: "make it the last character they used").
+    const int best = latest.count(you) ? latest[you] : -1;
     if (best >= 0 && !launcher::yglobby::main_picked()) launcher::yglobby::set_my_main(best);
   }).detach();
 }
@@ -900,6 +1128,10 @@ RECT slippi_text_rect() { const PlayLayout l = play_layout(); return LR(CX + 15,
 // Where the account line is, Vanilla shows its one choice instead: the box and its label.
 RECT vanilla_check_rect() { return LR(CX, play_layout().slippi_y, 330, 22); }
 RECT version_text_rect() { const PlayLayout l = play_layout(); return LR(CX + 15, l.version_y, 319, ui_fix_status() ? 17 : 24); }
+// "Change look" at the right end of the Mods line: the Look menu (Brawl Online, Classic, the pointer), which was
+// only under the colour wheel and hard to find from the Classic looks (owner 11-25).
+constexpr int kLookLinkW = 110;
+RECT look_link_rect() { const PlayLayout l = play_layout(); return LR(CX + CW - kLookLinkW, ui_fix_status() ? l.mods_y : 260, kLookLinkW, 17); }
 RECT drop_sub_rect() { return LR(CX, 86, CW, 20); }
 
 const wchar_t* HINT_TEXT =
@@ -997,10 +1229,12 @@ std::string rail_image_path() {
 void load_rail_art() {
   // One box for Bailey and for a player's picture: it fits under the page list in the shortest
   // window, so no picture can ever reach the nav text.
-  const int box_w = S(RAIL_W - 46), box_h = S(480 - (NAV_Y + 5 * NAV_GAP + NAV_H + 10) - 12);
-  if (g_dog) { DeleteObject(g_dog); g_dog = nullptr; }
+  const int box_w = S(RAIL_W - 24), box_h = S(480 - (NAV_Y + 5 * NAV_GAP + NAV_H + 10) - 12);
+  if (g_dog) { DeleteObject(g_dog); g_dog = nullptr; } g_dog_fit_of = nullptr;
   const std::string custom = rail_image_path();
-  if (!custom.empty()) g_dog = load_art_file(widen(custom), box_w, box_h, g_dog_w, g_dog_h);
+  // A player's picture loads at the size the roomiest place shows it (the newer look's space between the pages
+  // and the card, about 175x300 at 100%, twice that for sharp high-DPI screens); each look scales it down to fit.
+  if (!custom.empty()) g_dog = load_art_file(widen(custom), S(360), S(600), g_dog_w, g_dog_h);
   if (!g_dog) g_dog = load_art(IDB_BAILEY, box_w, box_h, g_dog_w, g_dog_h);
   launcher::skin::set_rail_art(g_dog, g_dog_w, g_dog_h);
   g_wordmark = load_art(IDB_MELEE_MARK, S(RAIL_W - 44), S(NAV_Y - 22), g_wordmark_w, g_wordmark_h);
@@ -1015,17 +1249,34 @@ void paint_rail(HDC dc) {
   // load_rail_art) and drawn over the gradient at her own aspect, whole.
   vgrad(dc, r, C_RAIL_TOP, C_RAIL_BOT);
   if (g_dog && g_dog_w > 0 && g_dog_h > 0) {
-    const int dw = g_dog_w, dh = g_dog_h;
+    // Fit the rail's box under the page list, at the picture's own aspect (Bailey loads at that size already).
+    const int box_w = S(RAIL_W - 24), box_h = std::max(S(40), (int)client.bottom - S(NAV_Y + 5 * NAV_GAP + NAV_H + 10) - S(12));
+    const double k = std::min({1.0, (double)box_w / g_dog_w, (double)box_h / g_dog_h});
+    const int dw = std::max(1, (int)(g_dog_w * k)), dh = std::max(1, (int)(g_dog_h * k));
     // Centred in what is left of the rail under the nav, so the gap above her matches the gap below.
     // Bottom-anchored left a dead band between the page list and her head.
     const int top = S(NAV_Y + 5 * NAV_GAP + NAV_H + 10);
     const int dx = (S(RAIL_W) - dw) / 2, dy = top + (client.bottom - top - dh) / 2;
+    // Drawn from a copy averaged down to exactly the drawn size: AlphaBlend shrinking the picture (loaded at the
+    // newer look's bigger size) skipped pixels, so on this rail it looked soft and grainy next to the newer look.
+    HBITMAP& fit = g_dog_fit; HBITMAP& fit_of = g_dog_fit_of; int& fit_w = g_dog_fit_w; int& fit_h = g_dog_fit_h;
+    HBITMAP shown = g_dog; int sw = g_dog_w, sh = g_dog_h;
+    if (dw != g_dog_w || dh != g_dog_h) {
+      if (fit_of != g_dog || fit_w != dw || fit_h != dh) {
+        if (fit) { DeleteObject(fit); fit = nullptr; }
+        DIBSECTION ds{};
+        if (GetObjectW(g_dog, sizeof ds, &ds) == sizeof ds && ds.dsBm.bmBits && ds.dsBm.bmBitsPixel == 32 && ds.dsBmih.biHeight < 0)
+          fit = resample((const uint8_t*)ds.dsBm.bmBits, g_dog_w, g_dog_h, dw, dh);
+        fit_of = g_dog; fit_w = dw; fit_h = dh;
+      }
+      if (fit) { shown = fit; sw = dw; sh = dh; }
+    }
     HDC md = CreateCompatibleDC(dc);
-    HGDIOBJ old = SelectObject(md, g_dog);
+    HGDIOBJ old = SelectObject(md, shown);
     BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     SetStretchBltMode(dc, HALFTONE);
     SetBrushOrgEx(dc, 0, 0, nullptr);
-    AlphaBlend(dc, dx, dy, dw, dh, md, 0, 0, g_dog_w, g_dog_h, bf);
+    AlphaBlend(dc, dx, dy, dw, dh, md, 0, 0, sw, sh, bf);
     g_dog_rect = RECT{dx, dy, dx + dw, dy + dh};
     SelectObject(md, old);
     DeleteDC(md);
@@ -1212,7 +1463,7 @@ void paint_play(HDC dc) {
       const RECT r = build_seg_rect(i);
       COLORREF top = C_BTN, bot = C_BTN, border = C_BTN_BORDER, text = C_DIM;
       if (i == on) { top = C_ACC_HI; bot = C_ACC_LO; border = NO_FILL; text = C_PLAY_TEXT; }
-      else if ((i != 1 && !installed) || (i == 1 && !recomp) || (i == 2 && !vanilla_supported())) { top = bot = RGB(0x1A, 0x21, 0x32); border = RGB(0x28, 0x31, 0x47); text = RGB(0x5C, 0x68, 0x7E); }
+      else if ((i != 1 && !installed) || (i == 1 && !recomp) || (i == 2 && !vanilla_supported())) { top = bot = launcher::theme::surface(RGB(0x1A, 0x21, 0x32)); border = launcher::theme::surface(RGB(0x28, 0x31, 0x47)); text = launcher::theme::surface(RGB(0x5C, 0x68, 0x7E)); }
       // In the Melee looks the choices wear Melee's frame too, as every button on the page does.
       if (brawl_pages()) { RECT g = r; InflateRect(&g, -S(3), 0);   // a gap between the choices
         launcher::skin::button(dc, g_main, g, launcher::lang::txw(names[i]), i == on, false, i != on && text == RGB(0x5C, 0x68, 0x7E)); continue; }
@@ -1271,14 +1522,16 @@ void paint_play(HDC dc) {
     dot(dc, CX, rows.version_y + 3, g_version_dot);
     row(rows.version_y, version, version_link, 319);
     dot(dc, CX, rows.mods_y + 3, mods_line == launcher::lang::tx("Mods: none active") ? C_FAINT : C_OK);
-    row(rows.mods_y, widen(mods_line), launcher::lang::txw(L"Open Mods folder"), CW - 15);
+    row(rows.mods_y, widen(mods_line), launcher::lang::txw(L"Open Mods folder"), CW - 15 - kLookLinkW);
+    draw_text(dc, launcher::lang::txw(L"Change look"), look_link_rect(), g_font, C_TEXT, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
   } else {
   dot(dc, CX, 239, g_version_dot);   // centred on the first line of version_text_rect
   draw_text(dc, widen(g_version_line), version_text_rect(), g_font, C_DIM, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
 
   // Same shape as the account and version lines: a dot, then dim text. Green dot while a mod is on.
   dot(dc, CX, 263, mods_line == launcher::lang::tx("Mods: none active") ? C_FAINT : C_OK);
-  draw_text(dc, widen(mods_line + " | " + launcher::lang::tx("Open Mods folder")), LR(CX + 15, 260, CW - 15, 17), g_font, C_DIM, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+  draw_text(dc, widen(mods_line + " | " + launcher::lang::tx("Open Mods folder")), LR(CX + 15, 260, CW - 15 - kLookLinkW, 17), g_font, C_DIM, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+  draw_text(dc, launcher::lang::txw(L"Change look"), look_link_rect(), g_font, C_TEXT, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
   }
   if (!vanilla_active()) paint_yougame_line(dc);
   RECT sep = LR(CX, rows.sep_y, CW, 1);
@@ -1287,6 +1540,12 @@ void paint_play(HDC dc) {
   // (a report, 11-11: the player had only done that). Say what is missing where the hint goes.
   if (g_iso.empty())
     draw_text(dc, launcher::lang::txw(L"No Melee disc chosen yet: press Browse and pick your Melee NTSC 1.02 ISO. A disc in the Mods folder only loads as a mod."),
+              LR(CX, rows.note_y, CW, 32), g_font_small, C_WARN, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
+  // A Source Port file is gone from the current install (an antivirus that removed it, a partial extract or update):
+  // Play falls back to Static Recomp without saying why (11-29 reports: no Ranked row there; "source port isn't
+  // installed anymore"). Which file, and the way back: a click on Source Port repairs it.
+  else if (const std::string gone = source_missing_file(); !gone.empty())
+    draw_text(dc, widen(gone) + launcher::lang::txw(L" is missing from the game folder, so the Source Port cannot start. Click Source Port above to repair it (allow the file in your antivirus if it removed it)."),
               LR(CX, rows.note_y, CW, 32), g_font_small, C_WARN, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
   else
     draw_text(dc, HINT_TEXT, LR(CX, rows.note_y, CW, 32), g_font_small, C_FAINT, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
@@ -1307,15 +1566,16 @@ void paint_play(HDC dc) {
     version_status = host::updater::dlss5_model_message();
     status_bad = host::updater::dlss5_model_state(g_dir) == host::updater::ModelState::Failed;
   }
-  draw_text(dc, widen(version_status), LR(398, rows.buttons_y, 188, 32), g_font_small, status_bad ? C_BAD : C_DIM,
-            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  // Its own line under the buttons (owner 11-30: drawn in the buttons' row it showed through between them).
+  draw_text(dc, widen(version_status), LR(CX, rows.buttons_y + 38, CW, 18), g_font_small, status_bad ? C_BAD : C_DIM,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 }
 
 
 
 
 void paint_build(HDC dc) {
-  round_rect(dc, LR(CX, 36, CW, 84), 10, RGB(0x14, 0x1C, 0x2C), RGB(0x14, 0x1C, 0x2C),
+  round_rect(dc, LR(CX, 36, CW, 84), 10, launcher::theme::surface(RGB(0x14, 0x1C, 0x2C)), launcher::theme::surface(RGB(0x14, 0x1C, 0x2C)),
              g_building ? C_ACC_LO : RGB(0x33, 0x40, 0x60));
   draw_text(dc, L"Drop your Melee NTSC 1.02 ISO here", LR(CX, 54, CW, 30), g_font_big, C_TEXT,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER);
@@ -1324,7 +1584,7 @@ void paint_build(HDC dc) {
 
   draw_text(dc, L"Verifies the disc and precompiles shaders for your GPU. The ISO is never copied. Its location is remembered for later launches.",
             LR(CX, 132, CW, 44), g_font_small, C_DIM, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
-  round_rect(dc, LR(CX, 226, CW, 106), 8, C_LOG_BG, C_LOG_BG, RGB(0x24, 0x2E, 0x46));
+  round_rect(dc, LR(CX, 226, CW, 106), 8, C_LOG_BG, C_LOG_BG, launcher::theme::surface(RGB(0x24, 0x2E, 0x46)));
 }
 
 namespace crash_report { void note_launch(); }   // launcher_crash.inl, below: the replay viewer counts as a launch too
@@ -1348,6 +1608,16 @@ struct HoldDrawing {
 // The Brawl Online look's window can be resized (from 980 x 560) and maximised; it keeps the size it was given.
 // Classic and the pages beside the skin's sidebar keep their fixed sizes.
 constexpr LONG kFixedFrame = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+// The work area of the monitor the launcher is on (B-1688: the primary one's pulled a launcher kept on a second
+// monitor back to the main one on every tab switch).
+RECT launcher_work_area() {
+  RECT work{};
+  if (g_launcher_test) return work;
+  MONITORINFO mi{sizeof mi};
+  if (HMONITOR m = MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST); m && GetMonitorInfoW(m, &mi)) return mi.rcWork;
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  return work;
+}
 void set_resizable(bool on) {
   const LONG_PTR st = GetWindowLongPtrW(g_main, GWL_STYLE);
   const LONG_PTR want = on ? (st | WS_THICKFRAME | WS_MAXIMIZEBOX) : (st & ~(LONG_PTR)(WS_THICKFRAME | WS_MAXIMIZEBOX));
@@ -1358,7 +1628,7 @@ void show_skin() {
   HoldDrawing hold;
   set_resizable(true);
   RECT size{0, 0, S(g_skin_w ? g_skin_w : 1264), S(g_skin_h ? g_skin_h : 711)}; AdjustWindowRect(&size, kFixedFrame | WS_THICKFRAME | WS_MAXIMIZEBOX, FALSE);
-  RECT work{}; if (!g_launcher_test) SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  const RECT work = launcher_work_area();
   int w = size.right - size.left, h = size.bottom - size.top;
   if (work.right > work.left) { w = std::min(w, int(work.right - work.left)); h = std::min(h, int(work.bottom - work.top)); }
   RECT cur{}; GetWindowRect(g_main, &cur);
@@ -1376,21 +1646,48 @@ void apply_look(int look) {
   else { launcher::skin::hide(); const int t = g_tab; g_tab = -1; select_tab(t < 0 ? 0 : t); if (t == 2) launcher::yglobby::open(); }
 }
 // The colour wheel's menu: the launcher's look, then its colour.
+void set_language(const std::string& code);
 void show_look_menu() {
   HMENU m = CreatePopupMenu();
   const int now = launcher::melee_look::look();
-  AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Look");
-  AppendMenuW(m, MF_STRING | (now == 0 ? MF_CHECKED : 0), 1, L"Classic");
-  AppendMenuW(m, MF_STRING | (now == 1 ? MF_CHECKED : 0), 2, L"Classic, Melee font");
-  AppendMenuW(m, MF_STRING | (now == 2 ? MF_CHECKED : 0), 3, L"Brawl Online by sarahkittyy");
+  AppendMenuW(m, MF_STRING | MF_GRAYED, 0, launcher::lang::txw(L"Look").c_str());
+  AppendMenuW(m, MF_STRING | (now == 0 ? MF_CHECKED : 0), 1, launcher::lang::txw(L"Classic").c_str());
+  AppendMenuW(m, MF_STRING | (now == 1 ? MF_CHECKED : 0), 2, launcher::lang::txw(L"Classic, Melee font").c_str());
+  AppendMenuW(m, MF_STRING | (now == 2 ? MF_CHECKED : 0), 3, launcher::lang::txw(L"Brawl Online by sarahkittyy").c_str());
+  // The pointer in the Melee looks (owner 11-25): the 3D hand, the first flat hand, or the Windows pointer;
+  // the hand can point left as a mouse pointer does. The Classic look always has the Windows pointer.
+  const int ptr = launcher::melee_look::pointer();
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(m, MF_STRING, 4, L"Launcher color");
+  if (now == 0) {
+    // Classic: one plain line, not four grayed choices with old checks on them (owner 11-27: "i broke it", the
+    // Windows pointer and Hand points left both checked and nothing pickable). The hand comes with the Melee looks.
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, launcher::lang::txw(L"Pointer: Windows (pick a Melee look for the hand)").c_str());
+  } else {
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, launcher::lang::txw(L"Pointer").c_str());
+    AppendMenuW(m, MF_STRING | (ptr == 0 ? MF_CHECKED : 0), 5, launcher::lang::txw(L"Melee hand").c_str());
+    AppendMenuW(m, MF_STRING | (ptr == 1 ? MF_CHECKED : 0), 6, launcher::lang::txw(L"Melee hand, flat").c_str());
+    AppendMenuW(m, MF_STRING | (ptr == 2 ? MF_CHECKED : 0), 7, launcher::lang::txw(L"Windows pointer").c_str());
+    // Pointing left is the hand's: with the Windows pointer it is neither offered nor shown as on.
+    AppendMenuW(m, MF_STRING | (ptr == 2 ? MF_GRAYED : (launcher::melee_look::pointer_left() ? MF_CHECKED : 0)), 8,
+                launcher::lang::txw(L"Hand points left").c_str());
+  }
+  AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(m, MF_STRING, 4, launcher::lang::txw(L"Launcher color").c_str());
+  // The languages (owner 11-30: in the Look menu, where the profile's globe was), each named in itself.
+  HMENU langs = CreatePopupMenu();
+  const auto& list = launcher::lang::languages();
+  for (size_t i = 0; i < list.size(); ++i)
+    AppendMenuW(langs, MF_STRING | (list[i].code == launcher::lang::current() ? MF_CHECKED : 0), 100 + i, list[i].native);
+  AppendMenuW(m, MF_POPUP, (UINT_PTR)langs, launcher::lang::txw(L"Language").c_str());
   RECT b{}; GetWindowRect(GetDlgItem(g_main, ID_THEME), &b);
   UINT align = TPM_BOTTOMALIGN | TPM_RIGHTALIGN; POINT at{b.right, b.top};
   if (launcher::skin::shown()) { GetCursorPos(&at); at.y -= S(14); align = TPM_BOTTOMALIGN | TPM_LEFTALIGN; }   // above the palette tool
   const int pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, at.x, at.y, 0, g_main, nullptr);
   DestroyMenu(m);
+  if (pick >= 100 && (size_t)(pick - 100) < list.size()) { set_language(list[pick - 100].code); return; }
   if (pick == 4) { open_theme_picker(); return; }
+  if (pick >= 5 && pick <= 7) { launcher::melee_look::set_pointer(pick - 5, launcher::melee_look::pointer_left()); save_ini(); return; }
+  if (pick == 8) { launcher::melee_look::set_pointer(launcher::melee_look::pointer(), !launcher::melee_look::pointer_left()); save_ini(); return; }
   if (pick >= 1 && pick <= 3 && pick - 1 != now) apply_look(pick - 1);
 }
 #include "launcher_crash.inl"
@@ -1449,6 +1746,25 @@ bool take_yougame_restart(std::string& folder, std::string& mode) {
   folder.swap(g_yg_restart_folder); mode.swap(g_yg_restart_mode);
   g_yg_restart_folder.clear(); g_yg_restart_mode.clear();
   return true;
+}
+// The Play page's "Play YouGame on <version>" (YouGame has not listed this release yet): Play starts that release from
+// now on, got first when it is not in Versions (refresh_updater picks it once installed). Owner 11-29.
+std::wstring play_yougame_on(const std::string& version) {
+  const std::string folder_name = version + "-legacy";   // host::updater::install_release's folder
+  if (file_exists(g_dir + "\\Versions\\" + folder_name + "\\melee_source.exe") && safe_version_folder(folder_name)) {
+    g_active_version = folder_name;
+    save_ini();
+    log_line("yougame: Play YouGame on %s: Play starts that release now", version.c_str());
+    if (g_main) InvalidateRect(g_main, nullptr, FALSE);
+    launcher::skin::repaint();
+    return widen("Play now starts " + version + " for YouGame. Choose version takes you back to " MELEE_PORT_VERSION ".");
+  }
+  if (host::updater::rollback_state() != host::updater::RollbackState::Downloading) {
+    g_rollback_consumed = false;
+    host::updater::install_release(version, false, g_dir);
+  }
+  log_line("yougame: Play YouGame on %s: getting it", version.c_str());
+  return widen("Getting " + version + ". Play starts it when it is ready (a minute or two).");
 }
 std::string yougame_restart_older(const launcher::yougame::Allowed& older, const std::string& mode) {
   const std::string folder_name = older.version + "-legacy";   // host::updater::install_release's folder
@@ -1564,6 +1880,12 @@ void yougame_connect() {
 void yougame_open_connect_from_game() {
   const launcher::yougame::Account a = launcher::yougame::account();
   if (vanilla_active() || (a.signed_in && !a.app)) { log_line("yougame: the game asked for Connect; already signed in"); return; }
+  // Signed in through the YouGame app and YouGame lists this build: the app's account plays (the game's next start
+  // takes it over the app's channel); no second sign-in window.
+  if (a.signed_in && a.app && launcher::yougame::listed_current()) {
+    log_line("yougame: the game asked for Connect; connected through the YouGame app, which plays this build: no second sign-in");
+    return;
+  }
   log_line("yougame: the game asked for Connect (a YouGame row, not signed in)");
   if (GetTickCount64() - g_yg_closed_at < 1500) return;
   if (g_yg_connecting.exchange(true)) { if (g_yg_start_check) g_yg_connect_queued = true; else launcher::yougame::web::raise_sign_in(); return; }
@@ -1593,10 +1915,19 @@ void pick_language() {
   for (size_t i = 0; i < list.size(); ++i)
     AppendMenuW(menu, MF_STRING | (list[i].code == launcher::lang::current() ? MF_CHECKED : 0), 1 + i, list[i].native);
   RECT r{}; GetWindowRect(g_lang_btn, &r);
-  const int pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom, 0, g_main, nullptr);
+  UINT align = 0; POINT at{r.left, r.bottom};
+  // The skin's status bar asks from its own "English" at the bottom right (owner 11-29: the list opened far away,
+  // at the classic layout's hidden button): open it just above where it was clicked, its right edge there.
+  if (launcher::skin::shown()) { GetCursorPos(&at); at.y -= S(10); align = TPM_BOTTOMALIGN | TPM_RIGHTALIGN; }
+  const int pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | align, at.x, at.y, 0, g_main, nullptr);
   DestroyMenu(menu);
-  if (pick <= 0 || (size_t)pick > list.size() || list[pick - 1].code == launcher::lang::current()) return;
-  g_language = list[pick - 1].code;
+  if (pick <= 0 || (size_t)pick > list.size()) return;
+  set_language(list[pick - 1].code);
+}
+// Saves the language and restarts the launcher, so every page is built again in it.
+void set_language(const std::string& code) {
+  if (code == launcher::lang::current()) return;
+  g_language = code;
   save_ini();
   wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
   ShellExecuteW(nullptr, L"open", exe, nullptr, widen(g_dir).c_str(), SW_SHOWNORMAL);
@@ -1687,7 +2018,7 @@ void draw_button(DRAWITEMSTRUCT* di) {
     if (disabled) { top = RGB(0x36, 0x33, 0x40); bot = RGB(0x30, 0x2D, 0x3A); text = RGB(0x78, 0x74, 0x84); }
   } else {
     top = bot = down ? C_BTN_DOWN : C_BTN; border = C_BTN_BORDER; text = C_TEXT;
-    if (disabled) { top = bot = RGB(0x1A, 0x21, 0x32); border = RGB(0x28, 0x31, 0x47); text = RGB(0x5C, 0x68, 0x7E); }
+    if (disabled) { top = bot = launcher::theme::surface(RGB(0x1A, 0x21, 0x32)); border = launcher::theme::surface(RGB(0x28, 0x31, 0x47)); text = launcher::theme::surface(RGB(0x5C, 0x68, 0x7E)); }
   }
   if (!launcher::melee_look::button(di->hDC, r, top, bot, primary ? launcher::theme::glow() : (disabled ? RGB(0x33, 0x3D, 0x55) : RGB(0x4D, 0x5B, 0x80))))
     round_rect(di->hDC, r, primary ? 10 : 7, top, bot, border);
@@ -1715,7 +2046,7 @@ void choose_rail_image();
 void select_tab(int idx) {
   const int previous = g_tab;
   g_tab = idx;
-  for (HWND h : g_play) if (h) ShowWindow(h, idx == 0 ? SW_SHOW : SW_HIDE);
+  for (HWND h : g_play) if (h && h != g_update_btn) ShowWindow(h, idx == 0 ? SW_SHOW : SW_HIDE);
   for (HWND h : g_build) if (h) ShowWindow(h, idx == 1 ? SW_SHOW : SW_HIDE);
   replay_layout();
   if (idx != 2) launcher::lobby::hide();
@@ -1728,7 +2059,7 @@ void select_tab(int idx) {
     AdjustWindowRect(&size,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,FALSE);
     int width=size.right-size.left, height=size.bottom-size.top;
     // The hidden test launcher (MELEE_LAUNCHER_TEST) stays off the desktop at its full size.
-    RECT work{}; if(!g_launcher_test) SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    const RECT work = launcher_work_area();
     if(work.right>work.left && work.bottom>work.top) {
       width=std::min(width,int(work.right-work.left));
       height=std::min(height,int(work.bottom-work.top));
@@ -1743,7 +2074,9 @@ void select_tab(int idx) {
   }
   mod_manager::show_page(idx == 4);
   if (idx == 0 && (!g_slippi_missing || vanilla_active())) ShowWindow(g_slippi_btn, SW_HIDE);
-  if (idx != 0) ShowWindow(g_update_btn, SW_HIDE);
+  const auto update_state = host::updater::state();
+  ShowWindow(g_update_btn, idx == 0 && (update_state == host::updater::State::UpdateAvailable ||
+                                       update_state == host::updater::State::Failed) ? SW_SHOW : SW_HIDE);
   if (skin_full && idx != 2) launcher::skin::compact(idx == 1 ? 5 : idx == 3 ? 3 : idx == 4 ? 4 : 2);   // e.g. Play found no game: Build, with the sidebar
   if (g_main) InvalidateRect(g_main, nullptr, FALSE);
 }
@@ -1785,6 +2118,27 @@ void start_build() {
 }
 
 void launch_game_now();
+
+struct RoomLaunch { int variant; std::string code; bool host; std::string ready_file; };
+constexpr UINT WM_APP_ROOM_LAUNCH = WM_APP + 56;
+std::string room_disc(int variant) {
+  if (variant != 1 && variant != 2) return {};
+  const std::string id = variant == 1 ? "akaneia" : "ace";
+  for (const auto& item : mod_manager::installed()) {
+    const auto& mod = item.second;
+    if ((item.first.find(id) != std::string::npos || mod.id.find(id) != std::string::npos) &&
+        launcher::mod_catalog::playable(mod) && file_exists(mod.path)) return mod.path;
+  }
+  return {};
+}
+std::string room_available(int variant) {
+  if (g_playing) return "Close your current game before joining this room.";
+  if (g_iso.empty()) return "Choose your Melee USA 1.02 disc first.";
+  if (!source_available()) return "Install the Source Port build first.";
+  if ((variant == 1 || variant == 2) && room_disc(variant).empty())
+    return std::string("Install ") + launcher::room::variant_name(variant) + " on the Mods page first.";
+  return {};
+}
 
 void warm_cache_thread() {
   log_line("Warming the graphics cache before launch (the first run may take 15 to 30 seconds)");
@@ -1868,7 +2222,7 @@ void choose_rail_image() {
     CopyFileW(file, (widen(g_dir + "\\rail-image") + ext).c_str(), FALSE);
   } else return;
   launcher::skin::set_rail_art(nullptr, 0, 0);
-  if (g_dog) { DeleteObject(g_dog); g_dog = nullptr; }
+  if (g_dog) { DeleteObject(g_dog); g_dog = nullptr; } g_dog_fit_of = nullptr;
   g_dog_rect = RECT{};
   load_rail_art();
   InvalidateRect(g_main, nullptr, FALSE);
@@ -1876,12 +2230,16 @@ void choose_rail_image() {
 // `tab` names the tab the window opens on ("mods" from the Mods page's "Choose skins"); empty keeps
 // the panel's own start. A window already waiting in standby cannot change its tab, so a tab request
 // starts a fresh one.
+bool game_exe_version_mismatch(const std::string& exe);   // below
 void open_settings(const std::string& tab) {
   if (g_playing) return;
   g_game_exe = game_exe();
   if (!file_exists(g_game_exe)) {
     select_tab(1); refresh_updater(); start_build(); return;
   }
+  // Settings from another release's program shows that release's pages (owner 11-30, Bud: no Voice chat on 1.0.48):
+  // said, as Play says it, instead of opened.
+  if (game_exe_version_mismatch(g_game_exe)) return;
   if (!tab.empty()) settings_standby_stop();
   if (g_settings_standby && WaitForSingleObject(g_settings_standby, 0) == WAIT_TIMEOUT && g_settings_standby_exe == g_game_exe) {
     AllowSetForegroundWindow(GetProcessId(g_settings_standby));
@@ -1990,9 +2348,10 @@ static std::wstring base_disc_problem(const std::string& path) {
   std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
   if (!f) return L"The disc image could not be opened. Choose your Melee NTSC 1.02 ISO again.";
   unsigned char hdr[8]{}; f.read((char*)hdr, 8);
+  // RVZ, WIA, NKit and CISO images are unpacked to a full ISO when picked or dropped (disc_rvz); GCZ is not.
   if (!std::memcmp(hdr, "RVZ\x01", 4) || !std::memcmp(hdr, "WIA\x01", 4) || !std::memcmp(hdr, "CISO", 4) ||
       (hdr[0] == 0x01 && hdr[1] == 0xC0 && hdr[2] == 0x0B && hdr[3] == 0xB1))
-    return L"This disc image is compressed (RVZ, GCZ, WIA or CISO). In Dolphin, right-click the game, choose Convert File and pick ISO, then choose that ISO here.";
+    return L"This disc image is compressed (GCZ). In Dolphin, right-click the game, choose Convert File and pick ISO, then choose that ISO here.";
   if (std::memcmp(hdr, "GALE01", 6) != 0)
     return L"This file is not a Melee NTSC disc image. Choose your own Melee NTSC 1.02 ISO.";
   if (hdr[7] != 2)
@@ -2037,15 +2396,24 @@ std::string exe_version(const std::string& path) {
 // A game program from another release beside this launcher (one report: a 0.8.63 melee_source.exe
 // left in a 0.8.97 folder) stops at once because its game library refuses it. Say which file and
 // what to do instead of starting it. A version picked under Versions runs its own folder's files.
+void test_action(const char* what);   // below
 bool game_exe_version_mismatch(const std::string& exe) {
   if (!g_active_version.empty() || std::string(MELEE_PORT_VERSION) == "dev") return false;
-  const std::string found = exe_version(exe);
-  if (found.empty() || found == MELEE_PORT_VERSION) return false;
+  const std::string read_version = exe_version(exe);
+  const std::string found = read_version.empty() ? "unknown" : read_version;
+  if (found == MELEE_PORT_VERSION) return false;
   const std::string name = exe.substr(exe.find_last_of("\\/") + 1);
-  const std::string text = name + " in this folder is version " + found + ", but this launcher is version " MELEE_PORT_VERSION
-      ". An update did not replace it (the file was in use, or antivirus held it).\n\nClose the game and the launcher, then "
-      "extract the whole " MELEE_PORT_VERSION " release zip over this folder again.";
-  centered_box(g_main, widen(text).c_str(), L"Melee Unlocked Launcher", MB_OK | MB_ICONWARNING);
+  // Repaired, not just reported (owner 11-30, Bud: a 1.0.48 launcher ran an older game, so Settings had no Voice
+  // chat): this release is downloaded again and every file put back; settings, saves and replays stay.
+  log_line("repair: %s is version %s, this launcher %s; downloading this release again", name.c_str(), found.c_str(), MELEE_PORT_VERSION);
+  if (g_launcher_test) { test_action(("repair: " + name + " " + found).c_str()); return true; }
+  g_install_requested = true;   // refresh_updater installs it the moment the check finds it
+  host::updater::check(MELEE_PORT_VERSION, true);
+  refresh_updater();
+  const std::string text = name + " in this folder is version " + found + ", not " MELEE_PORT_VERSION
+      ". The launcher is downloading " MELEE_PORT_VERSION " again and puts every file back; your settings, saves and "
+      "replays stay. Press Play when it is done.";
+  centered_box(g_main, widen(text).c_str(), L"Melee Unlocked Launcher", MB_OK | MB_ICONINFORMATION);
   return true;
 }
 
@@ -2058,14 +2426,39 @@ bool pick_on_disc() {
   return mod_manager::disc_for_play(g_engine == ENGINE_SOURCE ? "source" : "recomp", &g_mod_launch_iso, &g_mod_launch_key,
                                     &g_mod_launch_kind, &g_mod_launch_engine);
 }
+// Every YouGame match goes through this launcher's own sign-in (owner 11-30: "it really needs to stop caring where
+// you launched it from"). YouGame keeps players who started from the YouGame app apart from players who started
+// from a launcher, so a launcher holding only the app's account put the player on the app's side (logs: "matches go
+// through the YouGame app's channel ... the launcher is not signed in"), and a friend on the launcher's side was
+// refused both ways. Before a start, the launcher's own sign-in opens once; it is kept afterwards. True: wait for it.
+bool own_sign_in_first(const char* what) {
+  const launcher::yougame::Account a = launcher::yougame::account();
+  if (!a.signed_in || !a.app || vanilla_active() || test_scripted()) return false;
+  // A saved sign-in by code is the launcher's own: it takes over from the app's account with no window.
+  if (launcher::yougame::resume_token()) { log_line("yougame: %s: the launcher's sign-in by code replaces the YouGame app's account", what); return false; }
+  log_line("yougame: %s: only the YouGame app's account here; the launcher's own sign-in opens once so matches go the same way for everyone", what);
+  if (GetTickCount64() - g_yg_closed_at < 1500) return true;
+  if (g_yg_connecting.exchange(true)) { launcher::yougame::web::raise_sign_in(); return true; }
+  centered_box(g_main, launcher::lang::txw(L"Sign in to YouGame here once, so your matches can find every player. "
+                                            L"After that, press Play again.").c_str(), L"YouGame", MB_OK | MB_ICONINFORMATION);
+  yougame_sign_in_thread(false);
+  return true;
+}
 void start_game() {
+  if (own_sign_in_first("Play")) return;
   if (test_scripted()) {   // test runs: what Play would start, logged instead of started
     if (pick_on_disc()) {   // the disc mod switched On, as PLAY would start it
       test_action(("start_game mod " + g_mod_launch_kind + " on " + g_mod_launch_engine + ": " + g_mod_launch_iso).c_str());
       g_mod_launch_iso.clear(); g_mod_launch_key.clear(); g_mod_launch_engine.clear(); g_mod_launch_kind.clear(); return;
     }
-    const std::string exe = game_exe(); test_action(("start_game " + exe.substr(exe.find_last_of("\/") + 1) + (file_exists(exe) ? " (there)" : " (missing: would open Build)")).c_str()); return; }
-  if (g_playing || g_iso.empty()) return;
+    const std::string exe = game_exe(); test_action(("start_game " + exe.substr(exe.find_last_of("\\/") + 1) + (file_exists(exe) ? " (there)" : " (missing: would open Build)") + std::exchange(g_open_mode_args, std::string())).c_str()); return; }
+  // A press while a start is under way (the cache warm-up runs 15 to 30 s first, or the processor's build is still
+  // coming) starts nothing more: each press used to start one more warm-up and each warm-up one more game (11-29
+  // report: "I keep pressing it thinking nothing is happening and then I have like 4 games booted").
+  if (g_playing || g_building || g_launch_after_compat || g_iso.empty() || GetTickCount64() < g_start_pressed_until) { log_line("play: a start is already under way, press ignored"); return; }
+  // Dark from the press itself (owner 11-30: "pressed down and darkened"), not only once the game process exists: a
+  // YouGame start waits on its sign-in and ticket first. 20 s at most; a start that fails clears it at once.
+  g_start_pressed_until = GetTickCount64() + 20000; launcher::skin::repaint();
   if (yougame_sign_in_for_play()) return;   // the launcher's own sign-in first, once; the game starts when it closes
   if (const std::wstring problem = base_disc_problem(g_iso); !problem.empty()) {
     if (problem == kMexDiscProblem) {   // the mod disc goes where it plays, as a dropped one does
@@ -2099,6 +2492,7 @@ void start_game() {
   }
   if (g_warm_cache_on_play) {
     g_building = true;
+    launcher::skin::repaint();   // its Play buttons darken while the game starts
     EnableWindow(g_play_btn, FALSE);
     EnableWindow(g_build_btn, FALSE);
     std::thread(warm_cache_thread).detach();
@@ -2110,7 +2504,7 @@ void start_game() {
 std::string static_recomp_exe() {
   const bool want_compat = g_cpu_build == CPU_COMPAT || (g_cpu_build == CPU_AUTO && !cpu_has_avx2());
   const std::string dir = active_dir();
-  if (want_compat && file_exists(dir + "\\melee_port_compat.exe")) return dir + "\\melee_port_compat.exe";
+  if (want_compat && compat_current(dir + "\\melee_port_compat.exe")) return dir + "\\melee_port_compat.exe";
   return dir + "\\melee_port.exe";
 }
 void launch_game_now() {
@@ -2135,12 +2529,18 @@ void launch_game_now() {
   if (!g_mod_launch_iso.empty()) {
     exe = g_mod_launch_engine == "source" ? source_exe_in(source_exe_dir()) : static_recomp_exe();
     const std::string base = active_dir();
+    // Switchable Source Port packs are read from the saved choices at each boot.
+    // An explicit --mod-iso survives an in-game restart and overrides a saved Off.
+    const bool saved_layers = g_mod_launch_engine == "source" &&
+        (g_mod_launch_kind == "asset_mod" || g_mod_launch_kind == "tmce" || g_mod_launch_kind == "te");
     args = g_mod_launch_engine == "source"
-        ? " --iso \"" + g_iso + "\" " + (g_mod_launch_kind == "te" ? "--mod-gci" : "--mod-iso") + " \"" + g_mod_launch_iso + "\""
+        ? " --iso \"" + g_iso + "\""
         : " --iso \"" + g_mod_launch_iso + "\" --mod-base-iso \"" + g_iso + "\"";
+    if (g_mod_launch_engine == "source" && !saved_layers)
+      args += " --mod-iso \"" + g_mod_launch_iso + "\"";
     args += " --threaded-renderer --settings-path \"" + settings_ini_path() + "\"";
     // Explicit Source layers take precedence over automatic layers. Keep enabled TE alongside a disc.
-    if (g_mod_launch_engine == "source" && g_mod_launch_kind != "te")
+    if (g_mod_launch_engine == "source" && !saved_layers)
       for (const auto& entry : mod_manager::view().installed)
         if (entry.second.kind == "te" && entry.second.enabled && launcher::mod_catalog::playable(entry.second))
           args += " --mod-gci \"" + entry.second.path + "\"";
@@ -2157,7 +2557,7 @@ void launch_game_now() {
 #endif
     g_mod_launch_iso.clear(); g_mod_launch_engine.clear(); g_mod_launch_kind.clear();
   }
-  std::string cmd = "\"" + exe + "\"" + args + g_lobby_launch_args + g_yougame_launch_args +
+  std::string cmd = "\"" + exe + "\"" + args + g_lobby_launch_args + g_yougame_launch_args + std::exchange(g_open_mode_args, std::string()) +
       " --lobby-status-file \"" + g_dir + "\\lobby-game-status.json\"";
   g_lobby_game_active = !g_lobby_launch_args.empty();
   g_lobby_launch_args.clear();
@@ -2181,7 +2581,15 @@ void launch_game_now() {
   // it is started in the background with its own tray link (tray icon only, no window), on a worker so the game
   // starts at once; the game reaches its channel when it comes up. Matches stay on the launcher's bridge either way.
   // The app's window opens only from Open YouGame (or the player's own start).
+  // Connected through the YouGame app's account (the launcher's own sign-in ended): the game takes that account over
+  // the app's channel as well, as with the extension on. With the bridge alone it named nobody and the game asked for
+  // a second sign-in the player had already done (owner 11-29: "i never want to see this again").
+  const bool via_app = launcher::yougame::account().signed_in && launcher::yougame::account().app && launcher::yougame::listed_current();
+  // Owner 11-30: "when i launch without yougame extension it still shows up". The switch decides alone: unticked is
+  // no app channel and no extension, even when the account came from the YouGame app (matches then use the
+  // launcher's own sign-in). via_app is kept for the log.
   const bool hybrid = !vanilla_active() && launcher::yougame::extension();
+  if (via_app && !hybrid) log_line("yougame: extension off: the YouGame app's account is not used; matches use this launcher's sign-in");
   // The extension needs this launcher's YouGame app (production since 0.9.993). Without it (only YouGame Staging
   // on the computer, player report 11-21) the player is told once a session and offered the download page; the
   // other environment's running app is never taken for it (it used to count as "running" and nothing happened).
@@ -2254,12 +2662,14 @@ void launch_game_now() {
 #ifdef MELEE_NO_SLIPPI
     launcher::lobby::restart_after_match();   // no game took the lobby's port after all
 #endif
+    g_start_pressed_until = 0; launcher::skin::repaint();
     report_launch_error(error, exe, cwd);
     return;
   }
   CloseHandle(pi.hThread);
   crash_report::note_launch();
   g_playing = true;
+  launcher::skin::repaint();
   launcher::lobby::game_running(true); launcher::pad::game_running(true);
   launcher::melee_assets::set_disc(g_iso);
   EnableWindow(g_play_btn, FALSE);
@@ -2277,14 +2687,14 @@ void set_iso(const std::string& path) {
 
 void browse() {
   wchar_t file[MAX_PATH]{};
-  OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof ofn; ofn.hwndOwner = g_main; ofn.lpstrFilter = L"GameCube disc image (*.iso;*.gcm;*.rvz;*.wia)\0*.iso;*.gcm;*.rvz;*.wia\0All files\0*.*\0"; ofn.lpstrFile = file; ofn.nMaxFile = MAX_PATH; ofn.Flags = OFN_FILEMUSTEXIST;
+  OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof ofn; ofn.hwndOwner = g_main; ofn.lpstrFilter = L"GameCube disc image (*.iso;*.gcm;*.rvz;*.wia;*.ciso)\0*.iso;*.gcm;*.rvz;*.wia;*.ciso\0All files\0*.*\0"; ofn.lpstrFile = file; ofn.nMaxFile = MAX_PATH; ofn.Flags = OFN_FILEMUSTEXIST;
   if (GetOpenFileNameW(&ofn)) {
     // Dolphin's compressed images, and an NKit image of Melee 1.02, are unpacked to a full ISO first (the Mods page shows progress);
     // the 1.02 disc then becomes the game disc and a modded one goes into Mods.
     if (disc_rvz::detect(std::filesystem::path(file)) != disc_rvz::Format::NotCompressed) {
       mod_manager::open(); std::thread(mod_manager::install_file, std::wstring(file), std::string(), g_iso).detach(); return;
     }
-    if (mod_manager::hash_file(file, BCRYPT_MD5_ALGORITHM) != mod_manager::kVanillaMd5) {
+    if (!mod_manager::is_game_disc(file)) {
       // Not the vanilla disc. Only a Melee NTSC 1.02 disc can be a mod; anything else (another game, NTSC 1.00 or
       // 1.01, PAL, a trimmed image) used to be filed under Mods too, where it loaded nothing and the player was
       // told nothing (player report 11-21: "whenever I browse for an ISO it just goes to the mods tab").
@@ -2305,6 +2715,34 @@ void browse() {
 }
 
 bool g_update_prompted = false;
+// Repair: the newest release downloaded again over the game folder (the updater's own install, settings, saves and
+// replays kept), which puts a missing Source Port file back. Asked once per click; test runs log it and ask nothing.
+void offer_source_repair() {
+  const std::string gone = source_missing_file();
+  if (gone.empty()) return;
+  log_line("repair: %s is missing from the game folder; repair offered", gone.c_str());
+  if (g_launcher_test) { test_action(("repair offered: " + gone).c_str()); return; }
+  const std::wstring text = widen(gone) + launcher::lang::txw(L" is missing from the game folder, so the Source Port cannot start. An antivirus often moves it away after an update.\n\nRepair downloads Melee Unlocked again and puts every file back. Settings, saves and replays are kept. If your antivirus removed it, allow the file there too, or it may happen again.\n\nRepair now?");
+  if (centered_box(g_main, text.c_str(), L"Repair the Source Port", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+  log_line("repair: downloading this release again");
+  g_install_requested = true;   // refresh_updater installs it the moment the check finds it
+  host::updater::check(MELEE_PORT_VERSION, true);
+  refresh_updater();
+}
+// The update question: Yes / No with "Install updates automatically from now on" under them (a Windows task dialog,
+// in the player's language). True on Yes; *always: the box was ticked.
+bool update_question(const std::wstring& text, bool* always) {
+  const std::wstring body = launcher::lang::txw(text.c_str()), box = launcher::lang::txw(L"Install updates automatically from now on");
+  TASKDIALOGCONFIG c{}; c.cbSize = sizeof c; c.hwndParent = g_main;
+  c.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
+  c.pszWindowTitle = L"Melee Unlocked Launcher"; c.pszMainIcon = TD_INFORMATION_ICON; c.pszContent = body.c_str();
+  c.dwCommonButtons = TDCBF_YES_BUTTON | TDCBF_NO_BUTTON; c.nDefaultButton = IDNO; c.pszVerificationText = box.c_str();
+  int button = IDNO; BOOL ticked = FALSE;
+  if (FAILED(TaskDialogIndirect(&c, &button, nullptr, &ticked)))   // no task dialogs: the plain box
+    return centered_box(g_main, text.c_str(), L"Melee Unlocked Launcher", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+  *always = ticked != FALSE && button == IDYES;
+  return button == IDYES;
+}
 // An NVIDIA RTX 50 series card in this computer: the cards NVIDIA's DLSS 5 model runs on.
 bool rtx50_present() {
   IDXGIFactory1* factory = nullptr;
@@ -2338,6 +2776,8 @@ void offer_dlss5() {
 }
 
 void refresh_updater() {
+  { static bool dark = false; const bool now_dark = GetTickCount64() < g_start_pressed_until;   // the press's darkening ends
+    if (dark && !now_dark) launcher::skin::repaint(); dark = now_dark; }
   using host::updater::State;
   auto st = host::updater::state();
   if (!g_rollback_consumed && host::updater::rollback_state() == host::updater::RollbackState::Ready) {
@@ -2361,14 +2801,30 @@ void refresh_updater() {
     settings_standby_stop();
     host::updater::download_and_install();
     st = host::updater::state();
+  } else if (st == State::UpdateAvailable && g_auto_update && !g_update_prompted) {
+    // Install updates automatically: no question, only while no game runs (it waits for the game to close).
+    if (!g_playing && !g_building) {
+      g_update_prompted = true;
+      settings_standby_stop();
+      host::updater::download_and_install();
+      st = host::updater::state();
+    }
   } else if (st == State::UpdateAvailable && !g_update_prompted) {
     g_update_prompted = true;
     std::string text = "Melee Unlocked " + host::updater::latest_version() + " is available (you have " MELEE_PORT_VERSION ").\n\nUpdate now? The game folder is updated in place; settings, saves and replays are kept.\n\nNo keeps this version; the Update button stays on the Play page.";
-    if (centered_box(g_main, widen(text).c_str(), L"Melee Unlocked Launcher", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) { settings_standby_stop(); host::updater::download_and_install(); }
+    bool always = false;
+    if (update_question(widen(text), &always)) {
+      if (always) { g_auto_update = true; save_ini(); }
+      settings_standby_stop(); host::updater::download_and_install();
+    }
     st = host::updater::state();
   }
   std::string line = "Version " MELEE_PORT_VERSION ". " + host::updater::message() + " | " + launcher::lang::tx("What's new");
   if (st == State::Checking) line = "Version " MELEE_PORT_VERSION ". Checking for updates...";
+  // An older copy picked in Choose version is what Play and Settings start: said first, so "Up to date" is never
+  // read as the game's version (owner 11-30: 0.9.220 ran while this line said 1.0.47).
+  if (!g_active_version.empty())
+    line = "Playing " + g_active_version.substr(0, g_active_version.find('-')) + " (older copy). " + line;
   // A check that could not reach GitHub is not an error with this copy (it plays as it is): a faint dot, not red.
   COLORREF d = st == State::Checking ? C_FAINT : st == State::UpdateAvailable ? C_WARN
              : st == State::Failed ? (host::updater::check_failed() ? C_FAINT : C_BAD) : C_OK;
@@ -2378,11 +2834,15 @@ void refresh_updater() {
     g_version_line = line; g_version_dot = d;
     if (g_tab == 0) { invalidate(version_text_rect()); invalidate(LR(CX, play_layout().version_y + 3, 8, 8)); }
   }
-  ShowWindow(g_update_btn, (st == State::UpdateAvailable || st == State::Failed) && g_tab == 0 ? SW_SHOW : SW_HIDE);
-  set_text(g_update_btn, st == State::Failed ? "Retry" : "Update and restart");
+  // Always on the Play page (owner 11-27): Check for updates asks GitHub again, so a release published while the
+  // launcher is open shows without restarting it; with one found it is the Update button.
+  ShowWindow(g_update_btn, g_tab == 0 ? SW_SHOW : SW_HIDE);
+  set_text(g_update_btn, st == State::Failed ? "Retry" : st == State::UpdateAvailable ? "Update and restart"
+                         : st == State::Checking ? "Checking..." : st == State::Downloading || st == State::ReadyToInstall ? "Updating..."
+                         : "Check for updates");
   const bool choosing = host::updater::rollback_state() == host::updater::RollbackState::Downloading;
   EnableWindow(g_versions_btn, !choosing);
-  EnableWindow(g_update_btn, !choosing);
+  EnableWindow(g_update_btn, !choosing && st != State::Checking && st != State::Downloading && st != State::ReadyToInstall);
 }
 
 // What's new: the release notes from GitHub, the same text as each release page there, newest
@@ -2476,6 +2936,15 @@ void choose_version() {
     return;
   }
   HMENU menu = CreatePopupMenu();
+  // An older copy is in use (owner 11-29: "show them they are starting on Static Recomp and easily give them the option
+  // to go back to Source Port"): the way back first.
+  if (!g_active_version.empty()) {
+    AppendMenuW(menu, MF_STRING, 1902, launcher::lang::txw(source_available() ? L"Back to the current install (Source Port)"
+                                                                          : L"Back to the current install").c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  }
+  AppendMenuW(menu, MF_STRING | (g_auto_update ? MF_CHECKED : 0), 1901, launcher::lang::txw(L"Install updates automatically").c_str());
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING | (g_active_version.empty() ? MF_CHECKED : 0), 1900, launcher::lang::txw(L"Current install").c_str());
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   if (!installed.empty()) {
@@ -2501,12 +2970,22 @@ void choose_version() {
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)group, title.c_str());
   }
   RECT r{}; GetWindowRect(g_versions_btn, &r);
-  const UINT picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN, r.left, r.top, 0, g_main, nullptr);
+  // The Brawl Online look asks from its status line, where that button is not: the menu opened at the hidden
+  // button's place, far above (11-29 report). There it opens at the mouse, above the line.
+  POINT at{r.left, r.top};
+  if (launcher::skin::shown()) GetCursorPos(&at);
+  const UINT picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN, at.x, at.y, 0, g_main, nullptr);
   DestroyMenu(menu);
   SetTimer(g_main, ID_TIMER_STANDBY, 800, nullptr);
-  if (picked == 1900) { g_active_version.clear(); save_ini(); InvalidateRect(g_main, nullptr, FALSE); return; }
+  if (picked == 1901) { g_auto_update = !g_auto_update; save_ini(); g_update_prompted = false; return; }
+  if (picked == 1902) {   // back to the current install, on the Source Port when it is there
+    g_active_version.clear();
+    if (source_available()) g_engine = ENGINE_SOURCE;
+    save_ini(); InvalidateRect(g_main, nullptr, FALSE); launcher::skin::repaint(); return;
+  }
+  if (picked == 1900) { g_active_version.clear(); save_ini(); InvalidateRect(g_main, nullptr, FALSE); launcher::skin::repaint(); return; }
   if (picked >= 3000 && picked - 3000 < installed.size()) {
-    g_active_version = installed[picked - 3000]; save_ini(); InvalidateRect(g_main, nullptr, FALSE); return;
+    g_active_version = installed[picked - 3000]; save_ini(); InvalidateRect(g_main, nullptr, FALSE); launcher::skin::repaint(); return;
   }
   if (picked < 2000 || picked - 2000 >= catalog.size()) return;
   const std::string version = catalog[picked - 2000].version;
@@ -2565,7 +3044,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HWND tips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP,
                                   0,0,0,0,hwnd,nullptr,GetModuleHandleW(nullptr),nullptr);
         TOOLINFOW tip{sizeof tip};tip.uFlags=TTF_IDISHWND|TTF_SUBCLASS;tip.hwnd=hwnd;
-        std::wstring tip_text=launcher::lang::txw(L"Launcher color");   // the tooltip keeps its own copy
+        std::wstring tip_text=launcher::lang::txw(L"Look and color");   // the tooltip keeps its own copy (the Look menu: Brawl Online, Classic, pointer, colour)
         tip.uId=(UINT_PTR)g_play[6];tip.lpszText=tip_text.data();
         SendMessageW(tips,TTM_ADDTOOLW,0,(LPARAM)&tip);
       }
@@ -2577,7 +3056,6 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       create_replay_controls();
       select_tab(0);
       load_ini();
-      guess_main_from_replays();
       if (launcher::yougame::adopt_staging_app()) {
         log_line("yougame: only the YouGame Staging app is installed: using YouGame Staging (launcher.ini yougame_env=staging)");
         save_ini();
@@ -2593,16 +3071,21 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       g_engine = ENGINE_SOURCE;   // the only Game Build here, whatever launcher.ini last held
 #endif
       refresh_account_line();
+      guess_main_from_replays();   // after the account line: your Slippi code says which port in the replays was you
       ShowWindow(g_slippi_btn, g_slippi_missing && !vanilla_active() ? SW_SHOW : SW_HIDE);
       // YouGame: the bridge the game's YouGame rows ask (launcher_yougame.h), up for the whole run.
       launcher::yougame::set_on_session_change([] { PostMessageW(g_main, WM_APP_YOUGAME, 0, 0); });
       launcher::yougame::set_web_folder(widen(g_dir) + L"\\YouGameWeb");   // the sign-in page's browser view keeps its session here
+      if (g_launcher_test)
+        if (const char* folder = std::getenv("MELEE_LAUNCHER_TEST_WEB_FOLDER"))
+          launcher::yougame::set_web_folder(widen(folder));
 #ifndef MELEE_YOUGAME_COMING_SOON
       if (std::string why; !launcher::yougame::start_bridge(&why)) log_line("yougame: the launcher's bridge did not start (%s)", why.c_str());
       // Which builds YouGame allows: when it is on an older release, get that one beside this
       // version now, so the game's offer to restart in it is ready when a player takes it.
       launcher::yougame::set_restart_older(yougame_restart_older);
       launcher::yougame::set_open_connect([] { PostMessageW(g_main, WM_APP_YOUGAME_OPEN_CONNECT, 0, 0); });
+      launcher::yougame::set_resolve([](const std::string& typed, bool* lobby) { return launcher::yglobby::resolve_online_name(typed, lobby); });
       if (!vanilla_active())
         std::thread([exe = source_exe_dir() + "\\melee_source.exe", dll = source_exe_dir() + "\\melee_game.dll",
                      version = g_active_version.empty() ? std::string(MELEE_PORT_VERSION) : g_active_version.substr(0, g_active_version.find('-'))] {
@@ -2614,6 +3097,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             host::updater::install_release(older.version, false, g_dir);
         }).detach();
       launcher::yougame::warm();   // a saved sign-in is checked with YouGame now: one that ended asks for a new one at once
+      launcher::yougame::set_token_source([](bool force) { return launcher::yglobby::code_access_token(force); });   // sign-in by code
       // Connected by itself, no button and no window (owner 11-19): (a) the launcher's own sign-in its browser
       // view kept, asked through the hidden view; (b) else the YouGame app's account when the app runs and is
       // signed in; (c) else, when this launcher connected through the app before, the installed app started
@@ -2631,14 +3115,18 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           // YouGame does not list this build, yougame_sign_in_for_play).
           std::string why;
           const ULONGLONG asked = GetTickCount64();
+          // Then the launcher's sign-in by code (owner 11-30): YouGame takes its token like the browser view's
+          // session, so a player with either never lands on the YouGame app's side, which YouGame keeps apart.
+          std::string why_code;
           if (launcher::yougame::resume_web(&why)) how = "the launcher's own saved sign-in answered signed in";
+          else if (launcher::yougame::resume_token(&why_code)) how = "the launcher's own sign-in by code answered signed in";
           else {
             std::string detail;
             const bool declined = launcher::yougame::app_declined();
             if (declined) detail = "not asked: Disconnect was chosen for its account";
             if (!declined && launcher::yougame::sign_in_app(false, version, &detail) == launcher::yougame::AppSignIn::kSignedIn)
               how = "the YouGame app's account (" + detail + ")";
-            else how = "not connected: " + why + "; YouGame app: " + detail;
+            else how = "not connected: " + why + "; by code: " + why_code + "; YouGame app: " + detail;
           }
           how += " (" + std::to_string((GetTickCount64() - asked) / 1000) + " s)";
           log_line("yougame: at start: %s", how.c_str());
@@ -2666,6 +3154,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (line.empty() || line[0] == '#') continue;
             std::istringstream ss(line); std::string op; ss >> op; log("> " + line);
             if (op == "wait") { int ms = 0; ss >> ms; Sleep(ms); }
+            else if (op == "press" || op == "release") {   // a held press (marked 0x4000: held though no real button is down)
+              int x = 0, y = 0; ss >> x >> y; POINT p{}; HWND w = at(x, y, &p); const LPARAM xy = MAKELPARAM(p.x, p.y);
+              PostMessageW(w, WM_MOUSEMOVE, 0x4000, xy);
+              PostMessageW(w, op == "press" ? WM_LBUTTONDOWN : WM_LBUTTONUP, op == "press" ? (MK_LBUTTON | 0x4000) : 0, xy); Sleep(30);
+            }
             else if (op == "move" || op == "click") {
               int x = 0, y = 0; ss >> x >> y; POINT p{}; HWND w = at(x, y, &p); const LPARAM xy = MAKELPARAM(p.x, p.y);
               wchar_t cls[64] = {}; GetClassNameW(w, cls, 63); char c8[64] = {}; WideCharToMultiByte(CP_UTF8, 0, cls, -1, c8, 63, nullptr, nullptr); log(std::string("  at ") + c8);
@@ -2705,6 +3198,19 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               for (int i = 0; i <= n; ++i) { PostMessageW(m, WM_KEYDOWN, VK_DOWN, 1); Sleep(40); }
               PostMessageW(m, WM_KEYDOWN, VK_RETURN, 1); Sleep(400);
             }
+            else if (op == "bridge") {
+              // Hidden integration runs exercise the real launcher's sign-in, lookup and ticket path.
+              // The launch token goes only to the caller's private test file.
+              std::string directory, path; ss >> directory >> path;
+              std::replace(directory.begin(), directory.end(), '|', ' ');
+              std::replace(path.begin(), path.end(), '|', ' ');
+              launcher::yougame::set_build(MELEE_PORT_VERSION, widen(directory + "/melee_source.exe"), widen(directory + "/melee_game.dll"));
+              const std::string token = launcher::yougame::new_launch_token();
+              std::ofstream out(std::filesystem::u8path(path));
+              out << nlohmann::json{{"url", launcher::yougame::bridge_url()}, {"token", token}}.dump();
+              log("  real launcher bridge exported");
+            }
+            else if (op == "settings") { SendMessageW(g_main, WM_APP + 79, 0, 0); Sleep(300); }   // the Settings start's checks, logged
             else if (op == "quit") { PostMessageW(g_main, WM_CLOSE, 0, 0); break; }
           }
           log("done");
@@ -2737,6 +3243,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       SetTimer(hwnd, ID_TIMER, 500, nullptr);
       if (!g_launcher_test) SetTimer(hwnd, ID_TIMER_STANDBY, 1500, nullptr);
       DragAcceptFiles(hwnd, TRUE);
+      // A launcher running elevated (started by an elevated program, or as administrator) gets no drops from
+      // Explorer unless these messages are let through: a dropped disc did nothing in any look (11-25).
+      ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+      ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+      ChangeWindowMessageFilterEx(hwnd, 0x0049 /* WM_COPYGLOBALDATA */, MSGFLT_ALLOW, nullptr);
       if (g_launcher_test) mod_manager::test_get();
       if (g_launcher_test && std::getenv("MELEE_LAUNCHER_TEST_CHANGELOG")) host::updater::check(MELEE_PORT_VERSION);
       if (g_launcher_test && std::getenv("MELEE_LAUNCHER_TEST_REPLAY_LIST")) refresh_replays();   // writes the list there
@@ -2765,6 +3276,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP + 41: place_play_children(); capture_test_client(hwnd, "launcher-capture.bmp"); return 0;
     case WM_APP + 73: { std::unique_ptr<std::string> name((std::string*)lp); capture_test_client(hwnd, name->c_str()); return 0; }   // script: capture
     case WM_APP + 74: apply_look((int)wp); return 0;   // script: look
+    case WM_APP + 79: {   // script: settings (which program it would open, and its version check)
+      g_game_exe = game_exe();
+      if (!game_exe_version_mismatch(g_game_exe)) test_action(("settings opens " + g_game_exe.substr(g_game_exe.find_last_of("\\/") + 1)).c_str());
+      return 0;
+    }
     case WM_APP + 90:   // the settings window left nothing in front: the launcher again (the controller drives it)
       if (!IsIconic(hwnd)) { SetForegroundWindow(hwnd); BringWindowToTop(hwnd); }
       return 0;
@@ -2780,6 +3296,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETMINMAXINFO:
       if (g_main && (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME)) {
         RECT m{0, 0, S(980), S(560)}; AdjustWindowRect(&m, kFixedFrame | WS_THICKFRAME | WS_MAXIMIZEBOX, FALSE);
+        auto* mm = (MINMAXINFO*)lp; mm->ptMinTrackSize = {m.right - m.left, m.bottom - m.top}; return 0;
+      }
+      // The launcher's own look: never smaller than its layout can shrink to (owner 11-29, player report: past about
+      // three quarters of its size its letters stop shrinking, so a smaller window crowded them, cut "Check for
+      // updates" to "Ch..." and garbled the lists). Not the sidebar-only form beside a classic page.
+      if (g_main && launcher::skin::shown() && !launcher::skin::is_compact()) {
+        RECT m{0, 0, S(948), S(420)}; AdjustWindowRect(&m, (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE), FALSE);
         auto* mm = (MINMAXINFO*)lp; mm->ptMinTrackSize = {m.right - m.left, m.bottom - m.top}; return 0;
       }
       break;   // the skin covers the whole window at any size
@@ -2829,6 +3352,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       RECT mods_line = LR(CX, play_layout().mods_y, CW, 17);
       RECT version_line = version_text_rect();
       if (g_tab == 0 && PtInRect(&version_line, p)) { show_changelog(); return 0; }
+      if (RECT look = look_link_rect(); g_tab == 0 && PtInRect(&look, p)) { show_look_menu(); return 0; }
       if (g_tab == 0 && !vanilla_active() && PtInRect(&g_yg_link[0], p)) { yougame_connect(); return 0; }
       if (g_tab == 0 && !vanilla_active() && PtInRect(&g_yg_link[2], p)) {
         // One press, one toggle: a second press inside 350 ms (a bounce, a double click) changes nothing, and the
@@ -2880,6 +3404,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_tab != tab) { select_tab(tab); refresh_updater(); }
         return 0;
       }
+      if (RECT sr = build_seg_rect(0); g_tab == 0 && PtInRect(&sr, p) && !source_missing_file().empty()) { offer_source_repair(); return 0; }
       if (const int seg = build_seg_at(p); seg >= 0) select_build(seg);
       if (RECT cr = vanilla_check_rect(); g_tab == 0 && vanilla_active() && PtInRect(&cr, p)) {
         g_vanilla.own_code = !g_vanilla.own_code;
@@ -2906,8 +3431,14 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           break;   // no update source for this build (see the check at start)
 #endif
           if (host::updater::rollback_state() == host::updater::RollbackState::Downloading) break;
-          if (host::updater::state() == host::updater::State::Failed) host::updater::check(MELEE_PORT_VERSION);
-          else { settings_standby_stop(); host::updater::download_and_install(); }
+          if (host::updater::state() == host::updater::State::UpdateAvailable) { settings_standby_stop(); host::updater::download_and_install(); }
+          else if (host::updater::state() == host::updater::State::Idle || host::updater::state() == host::updater::State::UpToDate ||
+                   host::updater::state() == host::updater::State::Failed) {
+            // Check for updates (or Retry): a release found now asks its yes/no again.
+            g_update_prompted = false;
+            log_line("update: checking for a newer release (%s now)", MELEE_PORT_VERSION);
+            host::updater::check(MELEE_PORT_VERSION);
+          }
           refresh_updater();
           break;
         case ID_VERSIONS: choose_version(); break;
@@ -2967,7 +3498,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         bool vanilla = false;
         if (disc) {
           HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-          vanilla = mod_manager::hash_file(file, BCRYPT_MD5_ALGORITHM) == mod_manager::kVanillaMd5;
+          vanilla = mod_manager::is_game_disc(file);
           SetCursor(old);
         }
         const bool compressed_disc = disc_rvz::detect(std::filesystem::path(file)) != disc_rvz::Format::NotCompressed;
@@ -3031,14 +3562,26 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (*why != "app") SetForegroundWindow(hwnd);   // back from the sign-in window
       if (!wp && !why->empty()) MessageBoxW(hwnd, widen(*why).c_str(), L"YouGame", MB_OK | MB_ICONINFORMATION);
       if (*why == "app") log_line("yougame: connected with the account signed in to the YouGame app");
-      else log_line("yougame: sign-in window closed (%s)", wp ? "signed in" : why->empty() ? "closed by the player" : why->c_str());
+      else log_line("yougame: sign-in window closed (%s; the page %s)", wp ? "signed in" : why->empty() ? "closed by the player" : why->c_str(),
+                    launcher::yougame::web::last_sign_in_load().empty() ? "never loaded" : launcher::yougame::web::last_sign_in_load().c_str());
       if (g_tab == 0) InvalidateRect(hwnd, nullptr, FALSE);
       // Play opened it (yougame_sign_in_for_play): the game starts now, signed in or not.
       if (g_yg_play_after) { g_yg_play_after = false; start_game(); }
       return 0;
     }
+#ifndef MELEE_NO_SLIPPI
+    case WM_APP_SLIPPI_PROFILE: {   // the server's name and code arrived (slippi_profile_refresh)
+      const std::string before = g_slippi_line;
+      refresh_account_line();
+      log_line("slippi: account line from Slippi's server (%s)", before == g_slippi_line ? "same as user.json" : "user.json was stale");
+      if (before != g_slippi_line) InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+#endif
     case WM_APP_GAME_DONE:
-      g_playing = false;
+      g_playing = false; g_start_pressed_until = 0;
+      launcher::skin::repaint();
+      guess_main_from_replays();   // the picture follows the character just played (until you pick your mains)
       if (g_yg_reopen && !launcher::yougame::account().signed_in) { g_yg_reopen = false; g_yg_again = true; yougame_connect(); g_yg_again = false; }
       g_yg_reopen = false;
       // The game closed to play a Gecko code only the Static Recomp runs (host::request_engine_switch):
@@ -3091,8 +3634,34 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       // the moment it started.
       ShowWindow(hwnd, SW_SHOWNOACTIVATE);
       return 0;
+    case WM_APP+57: launcher::yglobby::refresh(); return 0;
+    case WM_APP_ROOM_LAUNCH: {
+      std::unique_ptr<RoomLaunch> launch(reinterpret_cast<RoomLaunch*>(lp));
+      if (!launch) return 0;
+      if (own_sign_in_first("room")) return 0;
+      if (const std::string error = room_available(launch->variant); !error.empty()) {
+        MessageBoxW(hwnd, widen(error).c_str(), L"YouGame room", MB_OK | MB_ICONINFORMATION);
+        return 0;
+      }
+      settings_standby_stop();
+      const int saved_engine = g_engine;
+      const auto saved_vanilla = g_vanilla;
+      g_engine = ENGINE_SOURCE; g_vanilla.vanilla = false;
+      g_game_exe = source_exe_in(source_exe_dir());
+      g_yougame_launch_args = " --no-mod-autodetect --launcher-arena " + launch->code +
+          (launch->host ? " host " : " guest ") + "\"" +
+          (launch->ready_file.empty() ? "-" : launch->ready_file) + "\" --room-melee103 " +
+          (launch->variant == 3 ? "on" : "off");
+      const std::string disc = room_disc(launch->variant);
+      if (!disc.empty()) g_yougame_launch_args += " --mod-iso \"" + disc + "\"";
+      launch_game_now();
+      g_yougame_launch_args.clear();
+      g_engine = saved_engine; g_vanilla = saved_vanilla;
+      return 0;
+    }
     case WM_APP_CACHE_WARM_DONE:
       g_building = false;
+      launcher::skin::repaint();
       EnableWindow(g_play_btn, !g_iso.empty() && !g_playing);
       EnableWindow(g_build_btn, !g_iso.empty());
       launch_game_now();
@@ -3103,7 +3672,36 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       // The lobby answers requests from here too (a banner), also before its page was opened, and
       // hears about a changed Game Build, setup or Mods folder within two seconds.
       launcher::lobby::tick_ui();
+      // The player may sign in to the app after opening this launcher.
+      static ULONGLONG app_account_checked = 0;
+      if (!g_launcher_test && !vanilla_active() && !launcher::yougame::account().signed_in &&
+          !launcher::yougame::app_declined() && GetTickCount64() - app_account_checked >= 15000 &&
+          !g_yg_connecting.exchange(true)) {
+        app_account_checked = GetTickCount64();
+        std::thread([version = yougame_build_version()] {
+          std::string detail;
+          if (launcher::yougame::sign_in_app(false, version, &detail) == launcher::yougame::AppSignIn::kSignedIn)
+            log_line("yougame: connected after the app signed in (%s)", detail.c_str());
+          g_yg_connecting = false;
+          PostMessageW(g_main, WM_APP_YOUGAME, 0, 0);
+        }).detach();
+      }
       replay_live_tick();   // "Watch live": opens a new broadcast game as it appears
+      if (g_launcher_test && std::getenv("MELEE_LAUNCHER_TEST_ROOM")) {
+        static bool opened = false;
+        if (!opened && launcher::yougame::account().signed_in) {
+          opened = true;
+          const std::string request = std::getenv("MELEE_LAUNCHER_TEST_ROOM");
+          launcher::room::open(request == "create" ? std::string() : request, 0, true);
+        }
+        const auto room = launcher::room::current();
+        if (room.can_start() && std::getenv("MELEE_LAUNCHER_TEST_ROOM_START")) launcher::room::start();
+        int ready = 0;
+        for (const auto& member : room.members) if (member.second.ready) ++ready;
+        std::ofstream(g_dir + "/room-test.json") << nlohmann::json{
+          {"code",room.code},{"connected",room.connected},{"members",room.members.size()},
+          {"ready",ready},{"started",room.started},{"launching",room.launching},{"error",room.error}}.dump();
+      }
       // Test mode: What's new opens once the notes arrive, and its text is written beside the launcher.
       if (static bool shown; g_launcher_test && !shown && std::getenv("MELEE_LAUNCHER_TEST_CHANGELOG") && !host::updater::releases().empty()) {
         shown = true;
@@ -3278,10 +3876,14 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT: {
       HDC dc = (HDC)wp;
-      if ((HWND)lp == g_log) { SetTextColor(dc, bo(C_LOG_TEXT)); SetBkColor(dc, bo(C_LOG_BG)); return brawl_pages() ? (LRESULT)field_brush() : (LRESULT)g_br_log; }
+      if ((HWND)lp == g_log) { SetTextColor(dc, bo(C_LOG_TEXT)); SetBkColor(dc, bo(C_LOG_BG)); if (brawl_pages()) return (LRESULT)field_brush();
+        static HBRUSH lb = nullptr; static COLORREF lc = 0; const COLORREF want = C_LOG_BG;
+        if (!lb || lc != want) { if (lb) DeleteObject(lb); lb = CreateSolidBrush(want); lc = want; }
+        return (LRESULT)lb; }
       SetTextColor(dc, bo(C_TEXT)); SetBkColor(dc, bo(C_FIELD)); return (LRESULT)field_brush();
     }
     case WM_DESTROY:
+      launcher::room::shutdown();
       launcher::lobby::shutdown();
       KillTimer(hwnd, ID_TIMER); settings_standby_stop(); host::updater::shutdown();
       if (g_dog) DeleteObject(g_dog);
@@ -3345,6 +3947,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
   // scaling a mismatched one.
   g_mark = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_MELEE_MARK), IMAGE_ICON, S(84), S(84), LR_DEFAULTCOLOR);
   g_font_mono = CreateFontW(-S(11), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+  launcher::theme::skin_shown = [] { return launcher::skin::shown(); };   // the Brawl Online look keeps its own palette
   g_br_field = CreateSolidBrush(C_FIELD);
   g_br_log = CreateSolidBrush(C_LOG_BG);
   WNDCLASSW wc{}; wc.lpfnWndProc = wnd_proc; wc.hInstance = inst; wc.lpszClassName = L"MeleeUnlockedLauncher";
@@ -3356,7 +3959,28 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
   std::wstring title = widen(std::string("Melee Unlocked Launcher ") + MELEE_PORT_VERSION);
   HWND hwnd = CreateWindowExW(0, wc.lpszClassName, title.c_str(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
   launcher::lobby::init(hwnd, g_dir);
-  launcher::yglobby::init(hwnd, {[](int) { start_game(); }, [] { save_ini(); }, std::string(MELEE_PORT_VERSION)});
+  // Play unranked / ranked / 2v2 start the game straight into that mode's search (owner 11-29: the plain start left
+  // him on the online menu), as Walter's Play links do.
+  launcher::yglobby::init(hwnd, {[](int what) {
+    static const char* modes[3] = {"unranked", "ranked", "doubles"};
+    if (what >= 0 && what < 3) g_open_mode_args = std::string(" --open-mode ") + modes[what];
+    if (what == 6) { const int want = launcher::yglobby::take_public_want(); g_open_mode_args = want ? " --public-lobby " + std::to_string(want) : std::string(" --open-mode friends"); }
+    if (what == 5) { const std::string code = launcher::yglobby::take_join_lobby(); if (!code.empty()) g_open_mode_args = " --join-lobby " + code; }
+    // Challenge (owner 12-01): your lobby in the game, that player invited to it.
+    if (what == 7) { const std::string code = launcher::yglobby::take_challenge(); g_open_mode_args = code.empty() ? std::string(" --open-mode friends") : " --invite-code " + code; }
+    start_game();
+  },[] { save_ini(); }, std::string(MELEE_PORT_VERSION)});
+  launcher::room::init({room_available,
+      [hwnd](int variant, const std::string& code, bool host, const std::string& ready) {
+        PostMessageW(hwnd, WM_APP_ROOM_LAUNCH, 0, (LPARAM)new RoomLaunch{variant, code, host, ready});
+      },
+      [hwnd] { PostMessageW(hwnd, WM_APP+57, 0, 0); },
+      std::string(MELEE_PORT_VERSION), g_dir});
+  launcher::skin::set_play_listed(play_yougame_on);   // YouGame has not listed this release: its button
+  launcher::skin::set_busy([] { return g_playing || g_building || g_launch_after_compat || GetTickCount64() < g_start_pressed_until; });   // its Play buttons dark meanwhile
+  launcher::yglobby::set_playing_probe(playing_now_character);   // "playing now" beside you in everyone's list
+  launcher::yglobby::set_sign_in([] { yougame_connect(); });   // Add a friend while signed out: no browser
+  launcher::yglobby::set_board_file(widen(active_dir() + "\\User\\lobby-board.txt"));   // the game writes it: the public lobbies board
   launcher::egg::init(hwnd);   // the character select's easter egg, over the launcher
   launcher::melee_assets::set_disc(g_iso);   // Melee's hand, frames and font, read from the player's own disc
   if (g_launcher_test && std::getenv("MELEE_LAUNCHER_TEST_ASSETS")) launcher::melee_assets::dump(g_dir);
@@ -3377,8 +4001,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
                                 s.yougame = a.signed_in ? widen(a.code.empty() ? a.name : a.code) : launcher::lang::txw(L"Connect");
                                 const std::string m = mod_manager::summary(); s.mods_on = m != launcher::lang::tx("Mods: none active");
                                 s.mods = s.mods_on ? widen(m.rfind("Mods: ", 0) == 0 ? m.substr(6) : m) : launcher::lang::txw(L"none");
-                                s.version = widen(MELEE_PORT_VERSION);
+                                // The version Play starts: an older one picked in Choose version shows here (11-29 report: picking one
+                                // seemed to do nothing, the line kept this launcher's version).
+                                // The folder's "-legacy" read as a fault (11-29 report): the number and "older copy" instead.
+                                s.version = g_active_version.empty() ? widen(MELEE_PORT_VERSION)
+                                    : widen(g_active_version.substr(0, g_active_version.find('-'))) + L" " + launcher::lang::txw(g_active_version.find("-legacy") != std::string::npos ? L"Static Recomp (older copy)" : L"(older copy)");
+                                s.extension = launcher::yougame::extension();
                                 if (host::updater::state() == host::updater::State::UpdateAvailable) s.update = launcher::lang::txw(L"Update to") + L" " + widen(host::updater::latest_version());
+                                else if (host::updater::state() == host::updater::State::Checking) s.update = launcher::lang::txw(L"Checking for updates...");
+                                else if (host::updater::state() == host::updater::State::Downloading || host::updater::state() == host::updater::State::ReadyToInstall) s.update = launcher::lang::txw(L"Updating...");
+                                // After a check: what it found (owner 11-29 "make sure check for updates works": a click on an up-to-date
+                                // launcher changed nothing on screen and read as broken). A click checks again.
+                                else if (host::updater::state() == host::updater::State::UpToDate) s.update = launcher::lang::txw(L"Up to date");
+                                else if (host::updater::state() == host::updater::State::Failed) s.update = launcher::lang::txw(L"Couldn't check, retry");
+                                else s.update = launcher::lang::txw(L"Check for updates");   // owner 11-27: no relaunch to see a new release
                                 const auto* cur = launcher::lang::find(launcher::lang::current()); s.language = cur ? cur->native : L"English";
                                 return s;
                               },
@@ -3389,6 +4025,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
                                 else if (part == 3) choose_version();
                                 else if (part == 4) PostMessageW(g_main, WM_COMMAND, ID_UPDATE, 0);
                                 else if (part == 5) PostMessageW(g_main, WM_COMMAND, ID_LANGUAGE, 0);
+                                else if (part == 6) {
+                                  launcher::yougame::set_extension(!launcher::yougame::extension());
+                                  save_ini();
+                                }
                               },
                               [] {   // the game build Play Melee starts (as the Game page's GAME BUILD row shows it)
                                 const int on = g_engine == ENGINE_SOURCE && source_available() ? (g_vanilla.vanilla && vanilla_supported() ? 2 : 0) : 1;
@@ -3399,11 +4039,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
                                 const bool have[3] = {source_available(), recomp_available(), source_available() && vanilla_supported()};
                                 const wchar_t* names[3] = {L"Source Port", L"Static Recomp (Legacy)", L"Vanilla"};
                                 HMENU m = CreatePopupMenu();
+                                // No Melee disc yet: the Classic look's Browse, here too (gone once a disc is chosen).
+                                if (g_iso.empty()) {
+                                  AppendMenuW(m, MF_STRING, 10, launcher::lang::txw(L"Browse for your Melee 1.02 ISO...").c_str());
+                                  AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                                }
                                 AppendMenuW(m, MF_STRING | MF_GRAYED, 0, launcher::lang::txw(L"Game build").c_str());
                                 for (int i = 0; i < 3; ++i) AppendMenuW(m, MF_STRING | (i == on ? MF_CHECKED : 0) | (have[i] ? 0 : MF_GRAYED), 1 + i,
                                   (launcher::lang::txw(names[i]) + (have[i] ? L"" : L"  (not installed)")).c_str());
                                 POINT p{}; GetCursorPos(&p);
                                 const int pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_main, nullptr); DestroyMenu(m);
+                                if (pick == 10) { browse(); return; }
                                 if (pick >= 1 && pick <= 3 && pick - 1 != on) { select_build(pick - 1); save_ini(); InvalidateRect(g_main, nullptr, FALSE); }
                               }});
   if (launcher::melee_look::look() == launcher::melee_look::kBrawlOnline) PostMessageW(hwnd, WM_APP + 71, 0, 0);   // open in that look
@@ -3412,8 +4058,24 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
   launcher::lobby::set_prefs(g_lobby_prefs);
   launcher::lobby::on_prefs_changed([] { g_lobby_prefs = launcher::lobby::prefs(); save_ini(); });
   if (g_launcher_test) SetWindowPos(hwnd, nullptr, -10000, -10000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
-  ShowWindow(hwnd, g_launcher_test ? SW_SHOWNOACTIVATE : show);
+  if (!g_launcher_test) register_link_scheme(exe);
+  // Walter's Play buttons: meleeunlocked://play/<mode> starts the game on that mode's select, the launcher kept in
+  // the background (minimized), as Play does.
+  const std::string link_mode = cmdline ? link_play_mode(cmdline) : std::string();
+  ShowWindow(hwnd, g_launcher_test ? SW_SHOWNOACTIVATE : !link_mode.empty() ? SW_SHOWMINNOACTIVE : show);
   std::thread(mod_manager::rescan).detach();
+  if (!link_mode.empty() && !g_launcher_test &&
+      hand_link_to_running_game(link_mode, (link_mode == "ranked" || link_mode == "unranked") ? launcher::yglobby::my_main() : -1)) {
+    DestroyWindow(hwnd);   // this copy was started only for the link: the open game took it
+    return 0;
+  }
+  if (!link_mode.empty() && !g_launcher_test) {
+    g_open_mode_args = " --open-mode " + link_mode;
+    // Ranked and Unranked search at once with your main (owner 12-01: "open the game in that mode and START searching").
+    if ((link_mode == "ranked" || link_mode == "unranked") && launcher::yglobby::my_main() >= 0)
+      g_open_mode_args += " --open-char " + std::to_string(launcher::yglobby::my_main());
+    PostMessageW(hwnd, WM_COMMAND, ID_PLAY, 0);
+  }
   MSG m;
   while (GetMessageW(&m, nullptr, 0, 0)) {
     if (!IsDialogMessageW(hwnd, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }

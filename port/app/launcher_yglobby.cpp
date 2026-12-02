@@ -6,7 +6,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "../runtime/hle/lobby_code.h"
 #include "launcher_yglobby.h"
+#include "launcher_room.h"
 #include <commctrl.h>
 #include "launcher_theme.h"
 #include "launcher_yougame.h"
@@ -32,6 +34,7 @@
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "crypt32.lib")
 #include <wincrypt.h>
+#include <bcrypt.h>
 #pragma comment(lib, "shlwapi.lib")
 
 #include <algorithm>
@@ -40,6 +43,10 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <cmath>
+#include <cwchar>
+#include <ctime>
+#include <cstring>
 
 #pragma comment(lib, "msimg32.lib")
 
@@ -50,7 +57,7 @@ namespace {
 
 // ---------------------------------------------------------------------------------------------- data
 
-const wchar_t* kBuildName[4] = {L"", L"Akaneia 1.0.1", L"ACE 2.0.1", L"Mod build"};
+const wchar_t* kBuildName[4] = {L"", L"Akaneia 1.0.1", L"ACE 2.0.1", L"20XX Melee 1.03"};
 const COLORREF kBuildColor[4] = {RGB(200, 210, 230), RGB(255, 179, 168), RGB(168, 212, 255), RGB(214, 190, 255)};
 
 // The page's sample data for lobbypreview=1 (the same as the owner's mockups).
@@ -62,12 +69,25 @@ Data preview_data() {
   d.me_matches = 24; d.me_wins = 14; d.me_losses = 10; d.me_label = L"Gold";
   d.me_history = {1440, 1452, 1447, 1466, 1471, 1460, 1478, 1490, 1486, 1499, 1493, 1505, 1512, 1504, 1511, 1520};
   d.players = {
+    {L"Hero88go", L"hero88go", 9, false, true, 1180, 0},   // a tagged row (DEV), matched by username like the live list
     {L"Kirbo", L"KIRB#221", 20, true, true, 1611, 0}, {L"Lucky Duck", L"DUCK#7", 16, false, true, 1388, 1},
     {L"Sandy", L"SAND#40", 12, true, true, -1, 0}, {L"knee", L"KNEE#1", 0, false, false, 1702, 0},
     {L"Pichu4L", L"PICH#88", 24, false, false, 1204, 2}, {L"wavedash_wendy", L"WEND#31", 9, true, false, 1459, 0},
     {L"ICYBOY", L"ICY#909", 14, false, false, -1, 0}, {L"shine4days", L"SHIN#12", 2, true, false, 1533, 1},
     {L"Moonwalker", L"MOON#5", 23, false, false, 1290, 0}, {L"puffpuff", L"PUFF#64", 15, false, false, 1101, 0},
   };
+  // Test runs: MELEE_LAUNCHER_TEST_ROWS="Shown=username,..." puts those rows first (a holder's tag and name colour).
+  if (std::getenv("MELEE_LAUNCHER_TEST"))
+    if (const char* t = std::getenv("MELEE_LAUNCHER_TEST_ROWS")) {
+      std::string all = t; size_t at = 0; int k = 0;
+      while (at < all.size()) {
+        const size_t end = std::min(all.find(',', at), all.size());
+        const std::string one = all.substr(at, end - at); const size_t eq = one.find('=');
+        if (eq != std::string::npos)
+          d.players.insert(d.players.begin() + k++, Player{std::wstring(one.begin(), one.begin() + eq), std::wstring(one.begin() + eq + 1, one.end()), 15, false, true, 1900, 0});
+        at = end + 1;
+      }
+    }
   d.rooms = {
     {L"hero's room", L"hero", L"Standard", {2}, 0, 1, 2, false, 0, 0, L"k7q2md"},
     {L"Doubles warmup", L"Kirbo", L"Standard", {20, 9, 15}, 1, 3, 4, false, 0, 1, L"zp4wqx"},
@@ -165,11 +185,14 @@ void parse_rooms(const json& rooms, Data& d) {
   for (const auto& r : rooms) {
     if (!r.is_object() || str(r, "code").empty()) continue;
     Room x; x.code = wide(str(r, "code"));
+    if (str(r, "mode") != "mu-launcher") continue;
     x.name = wide(str(r, "name")); if (x.name.empty()) x.name = L"Room " + x.code;
     x.host = wide(str(r, "host")); x.rules = wide(str(r, "rules"));
     const std::string mode = str(r, "mode"); x.size = num(r, "size", 2); x.players = num(r, "players", 1);
     x.mode = mode.find("team") != std::string::npos ? 1 : (x.size > 2 && mode.find("single") == std::string::npos) ? 2 : 0;
     x.in_game = str(r, "state") == "in_game"; x.viewers = num(r, "viewers"); x.build = build_of(r);
+    const std::string code = str(r, "code");
+    if (code.size() == 12 && code[0] == 'm' && code[1] >= '0' && code[1] <= '3') x.build = code[1]-'0';
     d.rooms.push_back(x);
   }
   d.known = true;
@@ -181,6 +204,16 @@ const char kMainsWorld[] = "player-mains";
 void trace(const char* fmt, int a = 0, int b = 0, int c = 0);
 std::mutex g_mains_mx;
 std::map<std::string, int> g_mains;     // username -> first main
+std::map<std::string, int> g_seen_mains;   // lower-case name or code -> last character in your replays (set_seen_mains)
+std::map<std::string, int> g_playing;      // username -> the character they are playing now (playing:<user>, fresh only)
+std::map<std::string, std::string> g_name_codes;   // folded username -> their YouGame code (code:<user>, resolve_name)
+std::map<std::string, std::string> g_searching;    // username -> "Ranked" etc. while they search (search:<user>, fresh only)
+// Owner 12-01: the join box takes "the username of the host or anyone in the lobby". lobby:<user> = [the lobby's host
+// code, unix seconds], fresh for 3 minutes, written by each player's own launcher from its game's lobby-now.json.
+std::map<std::string, std::string> g_member_lobby;  // folded username -> the host code of the lobby they are in
+std::string lobby_now_host();                       // this PC's game: the host code of its open lobby, "" when none
+std::function<int()> g_playing_probe;      // set_playing_probe
+int g_playing_mine = -1;                   // what this launcher last shared (-1 nothing)
 std::string g_my_username;              // YouGame's username for you ("friend": "you")
 std::atomic<bool> g_mains_busy{false}, g_mains_dirty{true};
 std::atomic<ULONGLONG> g_mains_next{0};
@@ -195,11 +228,31 @@ std::string url_part(const std::string& s) {
 }
 // One visit: a ticket from the YouGame app, the world's state over its WebSocket, your key set when it differs.
 bool visit_mains_world(bool staging, const std::string& version) {
-  const auto got = launcher::yougame::app::social(staging, version, {json{{"type", "mpTicket"}, {"world", kMainsWorld}, {"players", 2}, {"mode", "world"}}}, 10000);
-  auto it = got.answers.find("mpTicket");
-  trace("mains: ticket answered %d ok %d", it != got.answers.end(), it != got.answers.end() && it->second.is_object() && it->second.value("ok", false));
-  if (it == got.answers.end() || !it->second.is_object() || !it->second.value("ok", false)) return false;
-  const json t = it->second.value("result", json());
+  // Register usernames even when the launcher has never opened its social page.
+  // mpCode is the service's canonical username and code, rather than a display-name guess.
+  if (!launcher::yougame::account().app) {
+    std::string body;
+    if (launcher::yougame::site_get("/api/multiplayer/code", &body) == 200) {
+      const json identity = json::parse(body, nullptr, false);
+      note_my_username(str(identity, "username"));
+    }
+  }
+  const json ask = json{{"type", "mpTicket"}, {"world", kMainsWorld}, {"players", 2}, {"mode", "world"}};
+  json t;
+  if (launcher::yougame::account().app && launcher::yougame::app::running(staging)) {
+    const auto got = launcher::yougame::app::social(staging, version, {ask}, 10000);
+    auto it = got.answers.find("mpTicket");
+    trace("mains: ticket answered %d ok %d", it != got.answers.end(), it != got.answers.end() && it->second.is_object() && it->second.value("ok", false));
+    if (it == got.answers.end() || !it->second.is_object() || !it->second.value("ok", false)) return false;
+    t = it->second.value("result", json());
+  } else {
+    // No YouGame app: the launcher's own sign-in asks for the ticket (owner 11-29: nobody else's picture showed,
+    // because only players running the app ever read or wrote their mains).
+    try { t = json::parse(launcher::yougame::sdk_request(ask.dump(), version, 10000), nullptr, false); }
+    catch (const std::exception&) { trace("mains: the launcher's ticket was refused"); return false; }
+    trace("mains: ticket through the launcher's sign-in %d", t.is_object() ? 1 : 0);
+    if (!t.is_object()) return false;
+  }
   const std::string url = str(t, "url"), ticket = str(t, "ticket");
   if (url.rfind("https://", 0) != 0 || ticket.empty()) return false;
   std::string host = url.substr(8); if (const size_t sl = host.find('/'); sl != std::string::npos) host.resize(sl);
@@ -241,6 +294,102 @@ bool visit_mains_world(bool staging, const std::string& version) {
         const int ch = e.value()[0].get<int>(); if (ch >= 0 && ch < 26) seen[lower(e.key().substr(5))] = ch;
       }
       std::string me; { std::lock_guard<std::mutex> lock(g_mains_mx); me = lower(g_my_username); }
+      // Names to codes (owner 12-01: "enter friend code or YG friend name"): code:<user> = their YouGame code, written
+      // by their own launcher, read here so a typed name finds the code (resolve_name).
+      std::map<std::string, std::string> codes;
+      if (st.is_object()) for (auto e = st.begin(); e != st.end(); ++e)
+        if (e.key().rfind("code:", 0) == 0 && e.value().is_string() && !e.value().get<std::string>().empty())
+          codes[lobby_code::fold(e.key().substr(5))] = e.value().get<std::string>();
+      {
+        const std::string my_code = launcher::yougame::account().code;
+        const std::string key = "code:" + me;
+        if (!me.empty() && !my_code.empty() && (!st.is_object() || !st.count(key) || st[key] != json(my_code))) {
+          const std::string out = json{{"t", "set"}, {"d", {{key, my_code}}}, {"id", 3}}.dump();
+          if (WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, (PVOID)out.data(), (DWORD)out.size()) == NO_ERROR)
+            for (int i = 0; i < 20 && receive(msg); ++i) { const json m = json::parse(msg, nullptr, false); if (m.is_object() && m.value("t", std::string()) == "ack") break; }
+          trace("names: shared this player's code");
+        }
+        if (!me.empty() && !my_code.empty()) codes[lobby_code::fold(me)] = my_code;
+      }
+      { std::lock_guard<std::mutex> lock(g_mains_mx); g_name_codes = std::move(codes); }
+      // Searching now (owner 12-01): search:<user> = [what, unix seconds], fresh for 2 minutes; this player's own from
+      // the bridge's tickets (searching_now), written when it changes.
+      {
+        const long long unix_s = (long long)std::time(nullptr);
+        std::map<std::string, std::string> found;
+        if (st.is_object()) for (auto e = st.begin(); e != st.end(); ++e) {
+          if (e.key().rfind("search:", 0) != 0 || !e.value().is_array() || e.value().size() < 2) continue;
+          if (!e.value()[0].is_string() || !e.value()[1].is_number_integer()) continue;
+          const long long at = e.value()[1].get<long long>();
+          if (unix_s - at < 120 && at - unix_s < 60) found[lower(e.key().substr(7))] = e.value()[0].get<std::string>();
+        }
+        if (!me.empty()) {
+          const std::string now = launcher::yougame::searching_now(), key = "search:" + me;
+          const json want = now.empty() ? json::array() : json::array({now, unix_s});
+          const json have = st.is_object() && st.count(key) ? st[key] : json();
+          const bool stale = have.is_array() && have.size() >= 2 && have[1].is_number_integer() && unix_s - have[1].get<long long>() > 60;
+          const bool same = have.is_array() && have.size() >= 1 && want.size() >= 1 && have[0] == want[0];
+          if ((now.empty() ? have.is_array() && !have.empty() : !same || stale)) {
+            const std::string out = json{{"t", "set"}, {"d", {{key, want}}}, {"id", 4}}.dump();
+            if (WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, (PVOID)out.data(), (DWORD)out.size()) == NO_ERROR)
+              for (int i = 0; i < 20 && receive(msg); ++i) { const json m = json::parse(msg, nullptr, false); if (m.is_object() && m.value("t", std::string()) == "ack") break; }
+          }
+          if (now.empty()) found.erase(me); else found[me] = now;
+        }
+        std::lock_guard<std::mutex> lock(g_mains_mx); g_searching = std::move(found);
+      }
+      // In a lobby now: lobby:<user> = [host code, unix seconds] (resolve_name: any member's name finds the lobby).
+      {
+        const long long unix_s = (long long)std::time(nullptr);
+        std::map<std::string, std::string> in;
+        if (st.is_object()) for (auto e = st.begin(); e != st.end(); ++e) {
+          if (e.key().rfind("lobby:", 0) != 0 || !e.value().is_array() || e.value().size() < 2) continue;
+          if (!e.value()[0].is_string() || !e.value()[1].is_number_integer()) continue;
+          const long long at = e.value()[1].get<long long>();
+          const std::string host = e.value()[0].get<std::string>();
+          if (!host.empty() && unix_s - at < 180 && at - unix_s < 60) in[lobby_code::fold(e.key().substr(6))] = host;
+        }
+        if (!me.empty()) {
+          const std::string host = lobby_now_host(), key = "lobby:" + me;
+          const json want = host.empty() ? json::array() : json::array({host, unix_s});
+          const json have = st.is_object() && st.count(key) ? st[key] : json();
+          const bool stale = have.is_array() && have.size() >= 2 && have[1].is_number_integer() && unix_s - have[1].get<long long>() > 60;
+          const bool same = have.is_array() && !have.empty() && !want.empty() && have[0] == want[0];
+          if (host.empty() ? have.is_array() && !have.empty() : !same || stale) {
+            const std::string out = json{{"t", "set"}, {"d", {{key, want}}}, {"id", 6}}.dump();
+            if (WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, (PVOID)out.data(), (DWORD)out.size()) == NO_ERROR)
+              for (int i = 0; i < 20 && receive(msg); ++i) { const json m = json::parse(msg, nullptr, false); if (m.is_object() && m.value("t", std::string()) == "ack") break; }
+          }
+          if (host.empty()) in.erase(lobby_code::fold(me)); else in[lobby_code::fold(me)] = host;
+        }
+        std::lock_guard<std::mutex> lock(g_mains_mx); g_member_lobby = std::move(in);
+      }
+      // Signed in through the app, the list's own row may carry no username: the account's code is the same key,
+      // so your last character still reaches everyone's list (it was never written then).
+      if (me.empty()) me = lower(launcher::yougame::account().code);
+      // Playing now: playing:<user> = [character, unix seconds], fresh for 15 minutes (a match is shorter).
+      std::map<std::string, int> playing;
+      const long long unix_now = (long long)std::time(nullptr);
+      if (st.is_object()) for (auto e = st.begin(); e != st.end(); ++e) {
+        if (e.key().rfind("playing:", 0) != 0 || !e.value().is_array() || e.value().size() < 2) continue;
+        if (!e.value()[0].is_number_integer() || !e.value()[1].is_number_integer()) continue;
+        const int ch = e.value()[0].get<int>(); const long long at = e.value()[1].get<long long>();
+        if (ch >= 0 && ch < 26 && unix_now - at < 15 * 60 && at - unix_now < 60) playing[lower(e.key().substr(8))] = ch;
+      }
+      if (!me.empty()) {
+        const int now_ch = g_playing_mine;
+        const std::string key = "playing:" + me;
+        const json want = now_ch >= 0 ? json::array({now_ch, unix_now}) : json::array();
+        const json have = st.is_object() && st.count(key) ? st[key] : json();
+        if (have != want && !(now_ch < 0 && (have.is_null() || (have.is_array() && have.empty())))) {
+          const std::string out = json{{"t", "set"}, {"d", {{key, want}}}, {"id", 2}}.dump();
+          if (WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, (PVOID)out.data(), (DWORD)out.size()) == NO_ERROR)
+            for (int i = 0; i < 20 && receive(msg); ++i) { const json m = json::parse(msg, nullptr, false); if (m.is_object() && m.value("t", std::string()) == "ack") break; }
+          trace("playing: shared %d", now_ch);
+        }
+        if (now_ch >= 0) playing[me] = now_ch; else playing.erase(me);
+      }
+      { std::lock_guard<std::mutex> lock(g_mains_mx); g_playing = std::move(playing); }
       const std::vector<int> mine = my_mains();
       if (!me.empty() && !mine.empty()) {
         const std::string key = "main:" + me;
@@ -262,17 +411,153 @@ bool visit_mains_world(bool staging, const std::string& version) {
   WinHttpCloseHandle(s);
   return ok;
 }
+// ---------------------------------------------------------------------------------------------- the lobby board
+// The game's public lobbies (its online menu's Lobbies page) are listed on one YouGame room, "the board", where
+// each host sends a listing every 3 s: what it plays, how many are in, its code, its name, its room. The launcher
+// reads the same board so both show the same lobbies with the same names (owner 11-29: "it needs to be the same
+// info on all pages, launcher, in game"). The board takes the game's own key, which the game writes beside itself
+// (User/lobby-board.txt) the first time it goes online; until then the launcher has no board to read.
+std::mutex g_board_mx;
+std::wstring g_board_file;
+std::string lobby_now_host() {
+  std::wstring file; { std::lock_guard<std::mutex> lk(g_board_mx); file = g_board_file; }
+  const size_t slash = file.find_last_of(L"\\/");
+  if (slash == std::wstring::npos) return {};
+  const std::filesystem::path path(file.substr(0, slash + 1) + L"lobby-now.json");
+  std::error_code ec;
+  const auto age = std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(path, ec);
+  if (ec || age > std::chrono::seconds(10)) return {};   // the game rewrites it every 3 s while a lobby is open
+  std::ifstream f(path);
+  const json j = f ? json::parse(f, nullptr, false) : json();
+  return j.is_object() && j.value("active", false) ? j.value("code", std::string()) : std::string();
+}
+std::string g_join_lobby;          // the board lobby Join was pressed on (the host's code)
+std::vector<Room> g_board;          // the last read
+ULONGLONG g_board_next = 0;
+std::string board_room() {          // slippi::arena::arena_by_code_room("MU#PUBLIC")
+  uint64_t h = 1469598103934665603ull;
+  for (char c : std::string("MU#PUBLIC")) { h ^= (uint8_t)std::toupper((unsigned char)c); h *= 1099511628211ull; }
+  static const char kDigits[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+  std::string room = "mu";
+  for (int i = 0; i < 10; ++i) { room += kDigits[h % 36]; h /= 36; }
+  return room;
+}
+std::string b64_decode(const std::string& in) {
+  static const std::string k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out; uint32_t acc = 0; int bits = 0;
+  for (char c : in) { const size_t v = k.find(c); if (v == std::string::npos) continue; acc = acc << 6 | (uint32_t)v; bits += 6; if (bits >= 8) { bits -= 8; out.push_back((char)(acc >> bits)); } }
+  return out;
+}
+// The board's listing message (slippi_arena.cpp kListing = 21): want, players, then code, name and room, each a
+// length byte and its text. A Room as the launcher lists it, or false.
+bool board_listing(const std::string& b, Room* x) {
+  if (b.size() < 3 || (uint8_t)b[0] != 21) return false;
+  const int want = (uint8_t)b[1], players = (uint8_t)b[2];
+  size_t at = 3; std::string f[3];
+  for (auto& s : f) { if (at >= b.size()) return false; const size_t k = (uint8_t)b[at++]; if (at + k > b.size()) return false; s = b.substr(at, k); at += k; }
+  const int size = want == 1 ? 2 : want == 2 ? 3 : want == 3 ? 6 : 0;   // slippi_arena.cpp team_size
+  if (!size || f[0].empty()) return false;
+  x->code = wide(f[0]);                                                  // the host's code: Join goes to them
+  x->name = wide((f[1].empty() ? f[0] : f[1]) + "'s lobby");            // as the game's Lobbies page says it
+  x->host = wide(f[1]); x->rules = wide(want == 1 ? "2v2" : want == 2 ? "3v3" : "Free-for-all");
+  x->mode = want == 3 ? 2 : 1; x->size = size; x->players = players;
+  return true;
+}
+// One read: about 4 s on the board (a listing comes every 3 s from each lobby), then away.
+std::vector<Room> read_board(const std::string& version) {
+  std::vector<Room> out;
+  std::wstring file; { std::lock_guard<std::mutex> lk(g_board_mx); file = g_board_file; }
+  std::string key;
+  if (!file.empty()) if (FILE* f = _wfopen(file.c_str(), L"rb")) { char buf[128] = {}; if (std::fgets(buf, sizeof buf, f)) key = buf; std::fclose(f); }
+  while (!key.empty() && (key.back() == '\n' || key.back() == '\r')) key.pop_back();
+  if (key.empty() || key.size() > 64) { trace("board: no key yet"); return out; }
+  const std::string room = board_room();
+  const json ask = {{"type", "mpTicket"}, {"queue", "private"}, {"room", room}, {"players", 8},
+                    {"lobby", {{"version", 1}, {"minPlayers", 2}, {"maxLocalPlayers", 1}, {"compatibility", key}}}};
+  json t;
+  try { t = json::parse(launcher::yougame::sdk_request(ask.dump(), version, 10000), nullptr, false); }
+  catch (const std::exception&) { trace("board: ticket refused"); return out; }
+  const std::string url = str(t, "url"), ticket = str(t, "ticket");
+  if (url.rfind("https://", 0) != 0 || ticket.empty()) { trace("board: no ticket"); return out; }
+  std::string host = url.substr(8); if (const size_t sl = host.find('/'); sl != std::string::npos) host.resize(sl);
+  const std::wstring path = wide("/room/" + room + "?ticket=" + url_part(ticket));
+  HINTERNET s = WinHttpOpen(L"MeleeUnlocked launcher", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!s) return out;
+  WinHttpSetTimeouts(s, 5000, 5000, 5000, 1500);
+  HINTERNET c = WinHttpConnect(s, wide(host).c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+  HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+  HINTERNET ws = nullptr;
+  if (r && WinHttpSetOption(r, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) &&
+      WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr))
+    ws = WinHttpWebSocketCompleteUpgrade(r, 0);
+  if (r) WinHttpCloseHandle(r);
+  if (ws) {
+    const ULONGLONG until = GetTickCount64() + 4000;
+    std::vector<char> buf(64 * 1024); std::string msg;
+    while (GetTickCount64() < until) {
+      DWORD n = 0; WINHTTP_WEB_SOCKET_BUFFER_TYPE type{};
+      if (WinHttpWebSocketReceive(ws, buf.data(), (DWORD)buf.size(), &n, &type) != NO_ERROR) break;
+      if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
+      msg.append(buf.data(), n);
+      if (type != WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE && type != WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) continue;
+      const json m = json::parse(msg, nullptr, false); msg.clear();
+      if (!m.is_object() || str(m, "t") != "msg" || !m.count("d") || !m["d"].is_object() || str(m["d"], "kind") != "mu-arena") continue;
+      const std::string raw = b64_decode(str(m["d"], "b"));
+      if (raw.size() < 5) continue;
+      const size_t len = ((size_t)(uint8_t)raw[0] << 8) | (uint8_t)raw[1];
+      Room x;
+      if (!board_listing(raw.substr(2, len), &x)) continue;
+      bool known = false;
+      for (Room& k : out) if (k.code == x.code) { k = x; known = true; }
+      if (!known) out.push_back(x);
+    }
+    WinHttpWebSocketClose(ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
+    WinHttpCloseHandle(ws);
+  }
+  if (c) WinHttpCloseHandle(c);
+  WinHttpCloseHandle(s);
+  trace("board: %d lobbies", (int)out.size());
+  return out;
+}
+// Every round: the board's lobbies listed first, at most one read every 20 s. YouGame's own list names no host,
+// so its nameless rooms are left out once the board answers (they are not lobbies the game can show).
+void merge_board(Data& d, const std::string& version) {
+  const ULONGLONG now = GetTickCount64();
+  if (now >= g_board_next) {
+    g_board_next = now + 20000;
+    std::vector<Room> got = read_board(version);
+    std::lock_guard<std::mutex> lk(g_board_mx); g_board = std::move(got);
+  }
+  std::lock_guard<std::mutex> lk(g_board_mx);
+  if (g_board.empty()) return;
+  d.rooms.erase(std::remove_if(d.rooms.begin(), d.rooms.end(), [](const Room& r) { return r.host.empty() && r.name.rfind(L"Room ", 0) == 0; }), d.rooms.end());
+  d.rooms.insert(d.rooms.begin(), g_board.begin(), g_board.end());
+  // Who hosts one (owner 11-29: "show me In a party instead of in a match", with ask to join): their row says it.
+  auto low = [](std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; };
+  for (Player& p : d.players)
+    for (const Room& b : g_board)
+      if (!b.host.empty() && (low(b.host) == low(p.name) || low(b.host) == low(p.code))) { p.party = b.code; break; }
+}
 void publish_view();
 // From the worker, every round: a visit when due (first open, every 5 minutes, or your mains changed), never blocking it.
 void maybe_visit_mains(bool staging, const std::string& version) {
   const ULONGLONG now = GetTickCount64();
-  if (g_mains_busy || (!g_mains_dirty && now < g_mains_next)) return;
-  if (!launcher::yougame::app::running(staging)) return;
-  g_mains_busy = true; g_mains_dirty = false;
+  if (g_playing_probe) {
+    static ULONGLONG asked = 0;
+    if (now - asked > 10000) {
+      asked = now;
+      const int ch = g_playing_probe();
+      if (ch != g_playing_mine) { g_playing_mine = ch; g_mains_dirty = true; trace("playing: now %d", ch); }
+    }
+  }
+  if (!g_mains_dirty && now < g_mains_next) return;
+  if (!launcher::yougame::app::running(staging) && !launcher::yougame::account().signed_in) return;
+  if (g_mains_busy.exchange(true)) return;
+  g_mains_dirty = false;
   std::thread([staging, version] {
     const bool ok = visit_mains_world(staging, version);
     trace("mains world visit ok %d", ok);
-    g_mains_next = GetTickCount64() + (ok ? 5 * 60 * 1000ull : 10 * 60 * 1000ull);
+    g_mains_next = GetTickCount64() + (ok ? 30000ull : 60000ull);
     g_mains_busy = false;
     if (ok) publish_view();
   }).detach();
@@ -281,10 +566,13 @@ void maybe_visit_mains(bool staging, const std::string& version) {
 void parse_players(const json& players, Data& d) {
   if (!players.is_array()) return;
   d.players.clear();
+  d.me_listed = false;
   for (const auto& q : players) {
     if (q.is_object() && str(q, "friend") == "you") {
       note_my_username(str(q, "username"));
       if (!d.me_known) { d.me_known = true; d.me.name = wide(str(q, "name").empty() ? str(q, "username") : str(q, "name")); }
+      d.me.in_match = str(q, "status") == "in_match";   // your own row says it (data())
+      d.me_listed = true;                                // and YouGame's Online count has you already
     }
     if (!q.is_object() || str(q, "friend") == "you") continue;   // you are on your own card, not in the list
     Player x; x.name = wide(str(q, "name")); x.code = wide(str(q, "username"));
@@ -294,7 +582,12 @@ void parse_players(const json& players, Data& d) {
     const std::string f = str(q, "friend"); x.friend_ = f == "friends";
     x.link = f == "friends" ? 1 : f == "requested" ? 2 : f == "incoming" ? 3 : 0;
     x.rating = q.count("rating") && q["rating"].is_number() ? (int)q["rating"].get<double>() : -1; x.build = build_of(q);
-    x.avatar = str(q, "avatar"); if (x.avatar.rfind("https://", 0) != 0) x.avatar.clear();
+    // YouGame's rank board names the picture avatar_url (owner 11-30: the online list showed only grey heads).
+    for (const char* key : {"avatar_url", "avatar", "image", "picture"}) {
+      x.avatar = str(q, key);
+      if (x.avatar.rfind("https://", 0) == 0) break;
+      x.avatar.clear();
+    }
     if (x.avatar.empty() && std::getenv("MELEE_LAUNCHER_TEST")) if (const char* t = std::getenv("MELEE_LAUNCHER_TEST_AVATAR_URL")) x.avatar = t;   // test runs only
     d.players.push_back(x);
   }
@@ -510,11 +803,13 @@ std::string token() {
 }
 void expire() { std::lock_guard<std::mutex> lock(g_mx); g_access_until = 0; }   // a call answered 401: refresh next time
 }  // namespace device
+// The code sign-in's token for launcher_yougame (its token session, owner 11-30): force renews it.
+std::string code_access_token_impl(bool force) { if (force) device::expire(); return device::token(); }
 
 // ---------------------------------------------------------------------------------------------- pictures
 std::mutex g_pic_mx;
 std::map<std::string, std::shared_ptr<Gdiplus::Bitmap>> g_pics;   // url -> a round 64 px picture
-std::set<std::string> g_pic_tried;
+std::map<std::string, ULONGLONG> g_pic_retry;   // failed URLs retry after a short backoff
 std::filesystem::path pic_dir() {
   wchar_t* base = nullptr; std::filesystem::path p;
   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) p = std::filesystem::path(base) / L"Melee Unlocked" / L"avatars";
@@ -522,8 +817,11 @@ std::filesystem::path pic_dir() {
 }
 std::shared_ptr<Gdiplus::Bitmap> round_picture(const std::string& bytes) {
   if (bytes.empty()) return nullptr;
-  IStream* st = SHCreateMemStream((const BYTE*)bytes.data(), (UINT)bytes.size()); if (!st) return nullptr;
-  std::unique_ptr<Gdiplus::Bitmap> src(Gdiplus::Bitmap::FromStream(st)); st->Release();
+  IStream* raw = SHCreateMemStream((const BYTE*)bytes.data(), (UINT)bytes.size()); if (!raw) return nullptr;
+  // GDI+ may read lazily: keep the stream alive until the source bitmap is destroyed.
+  const auto release_stream = [](IStream* stream) { stream->Release(); };
+  std::unique_ptr<IStream, decltype(release_stream)> stream(raw, release_stream);
+  std::unique_ptr<Gdiplus::Bitmap> src(Gdiplus::Bitmap::FromStream(stream.get()));
   if (!src || src->GetLastStatus() != Gdiplus::Ok || !src->GetWidth()) return nullptr;
   auto out = std::make_shared<Gdiplus::Bitmap>(64, 64, PixelFormat32bppPARGB);
   Gdiplus::Graphics g(out.get()); g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias); g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
@@ -533,26 +831,47 @@ std::shared_ptr<Gdiplus::Bitmap> round_picture(const std::string& bytes) {
   tb.ScaleTransform(k, k); g.FillPath(&tb, &circle);
   return out;
 }
-// Loads up to `budget` pictures not tried yet: from the disk copy when under 7 days old, else from the web.
+// Successful pictures stay in memory. Transient download/decode failures retry after 30 seconds.
 bool fetch_pictures(const std::vector<Player>& players, int budget) {
   bool any = false; const auto dir = pic_dir(); std::error_code ec;
+  const ULONGLONG now = GetTickCount64();
   for (const auto& p : players) {
     if (budget <= 0) break;
-    if (p.avatar.empty()) continue;
-    { std::lock_guard<std::mutex> lock(g_pic_mx); if (!g_pic_tried.insert(p.avatar).second) continue; }
+    if (p.avatar.rfind("https://", 0) != 0) continue;
+    {
+      std::lock_guard<std::mutex> lock(g_pic_mx);
+      if (g_pics.count(p.avatar)) continue;
+      const auto retry = g_pic_retry.find(p.avatar);
+      if (retry != g_pic_retry.end() && now < retry->second) continue;
+    }
+    --budget;
     const auto file = dir.empty() ? std::filesystem::path() : dir / (std::to_wstring(std::hash<std::string>{}(p.avatar)) + L".img");
     std::string bytes;
+    std::shared_ptr<Gdiplus::Bitmap> pic;
     if (!file.empty() && std::filesystem::exists(file, ec) &&
         std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(file, ec) < std::chrono::hours(24 * 7)) {
       std::ifstream in(file, std::ios::binary); bytes.assign(std::istreambuf_iterator<char>(in), {});
-    } else {
-      --budget;
+      pic = round_picture(bytes);
+    }
+    if (!pic) {
+      // A corrupt cache must not suppress a fresh download for seven days.
+      if (!file.empty()) std::filesystem::remove(file, ec);
       const std::string rest = p.avatar.substr(8); const size_t slash = rest.find('/');
       const std::wstring host = wide(rest.substr(0, slash)), path = slash == std::string::npos ? L"/" : wide(rest.substr(slash));
-      if (https_get(host, path, &bytes) != 200 || bytes.size() > 1024 * 1024) bytes.clear();
-      if (!bytes.empty() && !file.empty()) { std::filesystem::create_directories(dir, ec); std::ofstream(file, std::ios::binary).write(bytes.data(), (std::streamsize)bytes.size()); }
+      bytes.clear();
+      const int status = https_get(host, path, &bytes);
+      if (status == 200 && bytes.size() <= 1024 * 1024) pic = round_picture(bytes);
+      if (pic && !file.empty()) {
+        std::filesystem::create_directories(dir, ec);
+        std::ofstream(file, std::ios::binary).write(bytes.data(), (std::streamsize)bytes.size());
+      }
+      if (!pic) trace("avatar: download/decode failed (HTTP %d, %zu bytes); retry in 30 seconds", status, bytes.size());
     }
-    if (auto pic = round_picture(bytes)) { std::lock_guard<std::mutex> lock(g_pic_mx); g_pics[p.avatar] = pic; any = true; }
+    {
+      std::lock_guard<std::mutex> lock(g_pic_mx);
+      if (pic) { g_pics[p.avatar] = pic; g_pic_retry.erase(p.avatar); any = true; }
+      else g_pic_retry[p.avatar] = now + 30000;
+    }
   }
   return any;
 }
@@ -574,6 +893,7 @@ void work(std::string version) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     HWND w = g_window_for_worker.load(), v = g_view_for_worker.load();
     const bool page = w && IsWindowVisible(w), view = v && IsWindowVisible(v);
+    maybe_visit_mains(launcher::yougame::env().id == "staging", version);
     if ((!page && !view) || IsIconic(GetAncestor(page ? w : v, GA_ROOT))) continue;   // only while a view of the lobby is in view
     const ULONGLONG now = GetTickCount64();
     if (g_reopened.exchange(false)) next_round = 0;   // the page was just opened: ask now
@@ -676,6 +996,7 @@ void work(std::string version) {
       if (!any) next_app = now + (retry_s ? (ULONGLONG)retry_s * 1000 : kBackoff);
       if (!any && retry_s) next_round = std::min(next_round, next_app);
     }
+    merge_board(l.data, version);
     trace("round: publish lobby %d", l.lobby);
     publish(l);
     maybe_visit_mains(staging, version);
@@ -700,7 +1021,8 @@ int g_hot = -1; int g_hot_act = -1, g_hot_arg = 0;   // the hovered item (index 
 bool g_tracking = false;
 
 enum Act { A_TAB_ONLINE, A_TAB_FRIENDS, A_ELO, A_LIVE_WATCH, A_PLAY, A_TAB_ROOMS, A_TAB_LIVE, A_FILTER,
-           A_PUBLIC, A_PRIVATE, A_CREATE, A_CODE_JOIN, A_ROOM, A_LIVE_ROW, A_PLAYER_WATCH, A_MY_MAIN, A_SIGN_IN };
+           A_PUBLIC, A_PRIVATE, A_CREATE, A_CODE_JOIN, A_ROOM, A_LIVE_ROW, A_PLAYER_WATCH, A_MY_MAIN, A_SIGN_IN,
+           A_ROOM_START, A_ROOM_INVITE, A_ROOM_LEAVE, A_ROOM_COPY };
 struct Hit { RECT r; int act, arg; };
 std::vector<Hit> g_hits;
 
@@ -709,13 +1031,39 @@ Data data_raw() {
   Data d; { std::lock_guard<std::mutex> lock(g_live_mx); d = g_live_state.data; }
   const std::vector<int> mine = my_mains(); d.me.main = mine.empty() ? -1 : mine.front();
   std::lock_guard<std::mutex> lock(g_mains_mx);
-  for (auto& p : d.players) if (p.main < 0) { std::string u; for (wchar_t c : p.code) u += (char)std::tolower((int)(c < 128 ? c : '?')); auto it = g_mains.find(u); if (it != g_mains.end()) p.main = it->second; }
+  auto low = [](const std::wstring& w) { std::string u; for (wchar_t c : w) u += (char)std::tolower((int)(c < 128 ? c : '?')); return u; };
+  for (auto& p : d.players) {
+    if (!p.in_match) {   // searching now (search:<user>): "Searching Ranked" on their row
+      auto s = g_searching.find(low(p.code));
+      if (s != g_searching.end()) p.searching = std::wstring(s->second.begin(), s->second.end());
+    }
+    if (p.in_match) {   // in a match: the character they are playing now, when their launcher shares it
+      auto now_it = g_playing.find(low(p.code));
+      if (now_it != g_playing.end()) { p.main = now_it->second; continue; }
+    }
+    if (p.main >= 0) continue;
+    auto it = g_mains.find(low(p.code));   // their pick or last character, from their own launcher
+    if (it != g_mains.end()) { p.main = it->second; continue; }
+    // else their last character in your own replays, by code, then by name (owner 11-29)
+    it = g_seen_mains.find(low(p.code)); if (it == g_seen_mains.end()) it = g_seen_mains.find(low(p.name));
+    if (it != g_seen_mains.end()) p.main = it->second;
+  }
   return d;
 }
 // Live games most watched first everywhere: the featured match (LIVE bar, Spectate) is the one most people watch.
 Data data() {
   Data d = data_raw();
+  // Higher ranks on top, then the unranked (owner 11-29); the list keeps friends in their own group.
+  std::stable_sort(d.players.begin(), d.players.end(), [](const Player& x, const Player& y) { return x.rating > y.rating; });
   std::stable_sort(d.live.begin(), d.live.end(), [](const Live& a, const Live& b) { return a.viewers > b.viewers; });
+  // You, first in the Online list while signed in, with the launcher open whether or not the game is (YouGame lists
+  // players only while their game is open, owner 11-27: "I want to see myself here"). Counted in Online then.
+  if (d.me_known && !d.me.name.empty() && !g_preview) {
+    Player you = d.me;
+    you.you = true; you.friend_ = false; you.link = 0;
+    d.players.insert(d.players.begin(), you);
+    if (!d.me_listed) ++d.online;
+  }
   return d;
 }
 int lobby_state() { if (g_preview) return SRC_OK; std::lock_guard<std::mutex> lock(g_live_mx); return g_live_state.lobby; }
@@ -729,13 +1077,20 @@ int dpi() { return g_exact_px ? 96 : g_fit_dpi ? g_fit_dpi : g_window ? GetDpiFo
 int S(int n) { return MulDiv(n, dpi(), 96); }
 RECT rc(int x, int y, int w, int h) { return RECT{x, y, x + w, y + h}; }
 
-const COLORREF C_BG_TOP = RGB(0x17, 0x1F, 0x30), C_BG_BOT = RGB(0x11, 0x18, 0x25), C_PANEL = RGB(0x19, 0x21, 0x31),
-               C_SEP = RGB(0x22, 0x2B, 0x42), C_TEXT = RGB(0xE7, 0xEC, 0xF5), C_DIM = RGB(0x8D, 0x9B, 0xB5),
-               C_FAINT = RGB(0x66, 0x74, 0x8E), C_BTN = RGB(0x21, 0x2B, 0x42), C_BTN_BORDER = RGB(0x35, 0x41, 0x5F),
-               C_BTN_HOT = RGB(0x2A, 0x36, 0x52), C_FIELD = RGB(0x0E, 0x15, 0x22), C_FIELD_BORDER = RGB(0x2B, 0x36, 0x52),
-               C_OK = RGB(0x5A, 0xC8, 0x8A), C_AMBER = RGB(0xE5, 0xA8, 0x4A), C_CHIP = RGB(0x26, 0x30, 0x4A),
-               C_CHIP_TEXT = RGB(0xC8, 0xD2, 0xE6), C_WATCH = RGB(0xCD, 0xB8, 0xFF), C_LIVE_BG = RGB(0x5A, 0x1F, 0x26),
-               C_LIVE = RGB(0xFF, 0x8F, 0x8F), C_FRIEND = RGB(0x9F, 0x71, 0xF1);
+// The navy ones take the launcher colour with the Melee look's "Color the whole launcher" (launcher_theme.h).
+#define C_BG_TOP launcher::theme::surface(RGB(0x17, 0x1F, 0x30))
+#define C_BG_BOT launcher::theme::surface(RGB(0x11, 0x18, 0x25))
+#define C_PANEL launcher::theme::surface(RGB(0x19, 0x21, 0x31))
+#define C_SEP launcher::theme::surface(RGB(0x22, 0x2B, 0x42))
+#define C_DIM launcher::theme::surface(RGB(0x8D, 0x9B, 0xB5))
+#define C_FAINT launcher::theme::surface(RGB(0x66, 0x74, 0x8E))
+#define C_BTN launcher::theme::surface(RGB(0x21, 0x2B, 0x42))
+#define C_BTN_BORDER launcher::theme::surface(RGB(0x35, 0x41, 0x5F))
+#define C_BTN_HOT launcher::theme::surface(RGB(0x2A, 0x36, 0x52))
+#define C_FIELD launcher::theme::surface(RGB(0x0E, 0x15, 0x22))
+#define C_FIELD_BORDER launcher::theme::surface(RGB(0x2B, 0x36, 0x52))
+#define C_CHIP launcher::theme::surface(RGB(0x26, 0x30, 0x4A))
+const COLORREF C_TEXT = RGB(0xE7, 0xEC, 0xF5), C_OK = RGB(0x5A, 0xC8, 0x8A), C_AMBER = RGB(0xE5, 0xA8, 0x4A), C_CHIP_TEXT = RGB(0xC8, 0xD2, 0xE6), C_WATCH = RGB(0xCD, 0xB8, 0xFF), C_LIVE_BG = RGB(0x5A, 0x1F, 0x26), C_LIVE = RGB(0xFF, 0x8F, 0x8F), C_FRIEND = RGB(0x9F, 0x71, 0xF1);
 const COLORREF kTierColor[6] = {RGB(0xD9, 0x90, 0x63), RGB(0xC9, 0xD2, 0xDC), RGB(0xF0, 0xC2, 0x4A),
                                 RGB(0x5F, 0xD8, 0xC8), RGB(0x77, 0xBA, 0xF2), RGB(0xFF, 0xC8, 0x57)};
 const wchar_t* kTierName[6] = {L"Bronze", L"Silver", L"Gold", L"Platinum", L"Diamond", L"Challenger"};
@@ -803,7 +1158,23 @@ HICON stock_icon(int character, int px) {
   if (!icon) icon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(100 + character), IMAGE_ICON, px, px, LR_DEFAULTCOLOR);
   return icon;
 }
-void stock(HDC dc, int character, int x, int y, int px) {
+void stock(HDC dc, int character, int x, int y, int px, const std::wstring& name = std::wstring()) {
+  // No main known and a name: the name's first letter on a colour of its own (owner 11-30: rows of grey heads).
+  // YouGame gives games names and usernames, never pictures (its SDK guide), so this is the picture for most players.
+  if (character < 0 && !name.empty()) {
+    static const COLORREF kHues[8] = {RGB(0xE0, 0x5A, 0x4E), RGB(0xE8, 0x9B, 0x3A), RGB(0xC9, 0xB0, 0x2E), RGB(0x4F, 0xB5, 0x6A),
+                                      RGB(0x36, 0xA9, 0xB8), RGB(0x4C, 0x7F, 0xE0), RGB(0x8E, 0x63, 0xD9), RGB(0xD0, 0x5C, 0xA8)};
+    unsigned h = 2166136261u;
+    for (wchar_t c : name) h = (h ^ (unsigned)towlower(c)) * 16777619u;
+    fill(dc, rc(x, y, S(px), S(px)), kHues[h % 8], px / 2);
+    wchar_t first = 0;
+    for (wchar_t c : name) if (iswalnum(c)) { first = towupper(c); break; }
+    if (first) {
+      HFONT f = make_font(std::max(9, px * 11 / 20), FW_BOLD, L"Segoe UI");
+      text(dc, std::wstring(1, first), rc(x, y, S(px), S(px)), f, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE); DeleteObject(f);
+    }
+    return;
+  }
   if (character < 0) {   // YouGame does not say who a player mains: a plain avatar
     fill(dc, rc(x, y, S(px), S(px)), RGB(0x2B, 0x36, 0x52), px / 2);
     HFONT f = make_font(std::max(9, px * 2 / 3), FW_NORMAL, L"Segoe MDL2 Assets");
@@ -889,7 +1260,7 @@ void header(HDC dc, const Data& d, int W) {
     badge(dc, my_tier_of(d), right - bw, S(23), 30); right -= bw + S(8);
     text(dc, d.me.name, rc(right - nw, d.me.code.empty() ? S(29) : S(21), nw, S(18)), g_f.bold, RGB(255, 255, 255));
     text(dc, d.me.code, rc(right - nw, S(38), nw, S(14)), g_f.sm, C_DIM); right -= nw + S(6);
-    stock(dc, d.me.main, right - S(22), S(27), 22); hit(rc(right - S(24), S(25), S(26), S(26)), A_MY_MAIN); right -= S(22) + S(12);
+    stock(dc, d.me.main, right - S(22), S(27), 22, d.me.name); hit(rc(right - S(24), S(25), S(26), S(26)), A_MY_MAIN); right -= S(22) + S(12);
     fill(dc, rc(right, S(24), 1, S(28)), C_SEP); right -= S(12);
   }
   if (d.known) {   // 128 online \u00B7 96 in game \u00B7 14 in rooms
@@ -943,15 +1314,22 @@ void online_list(HDC dc, const Data& d, RECT p) {
     const int eloW = g_elo ? S(30) + S(6) : 0;
     const int badgeX = x1 - eloW - S(24), eyeX = badgeX - S(8) - S(20), nameR = eyeX - S(8);
     const int midY = y + (h - S(24)) / 2;
-    if (q.main >= 0 || !draw_avatar(dc, q.avatar, x0 + S(4), midY, S(24))) stock(dc, q.main, x0 + S(4), midY, 24);
+    if (q.main >= 0 || !draw_avatar(dc, q.avatar, x0 + S(4), midY, S(24))) stock(dc, q.main, x0 + S(4), midY, 24, q.name);
     int nx = x0 + S(38), ny = y + (lines == 3 ? S(4) : S(4));
     if (q.friend_) { text(dc, kFriend, rc(nx, ny, S(16), S(18)), g_f.icon_small, C_FRIEND); nx += S(18); }
-    text(dc, q.name, RECT{nx, ny, nameR, ny + S(18)}, g_f.name, C_TEXT);
+    const std::wstring shown = q.you ? q.name + L" (you)" : q.name;
+    const NameTag* tag = tag_of(q);
+    const int tagW = tag ? width_of(dc, g_f.tiny, tag->word) + S(10) + (int)tag_lead(*tag, S(14)) : 0, devW = tag ? tagW + S(4) : 0;
+    text(dc, shown, RECT{nx, ny, nameR - devW, ny + S(18)}, g_f.name, tag && tag->name ? tag->name : C_TEXT);
+    if (tag) {   // the tag right after the name, centred on the name's line (owner 11-29)
+      const int px = std::min(nx + width_of(dc, g_f.name, shown) + S(5), nameR - tagW);
+      draw_tag(dc, rc(px, ny + S(2), tagW, S(14)), *tag, g_f.tiny, C_BG_BOT);
+    }
     const int t = tier_of(q.rating);
-    runs(dc, {{q.in_match ? L"In match" : L"Online", g_f.sm, q.in_match ? C_AMBER : C_OK}, {L" \u00B7 ", g_f.sm, C_DIM},
-              {t >= 0 ? kTierName[t] : L"Unranked", g_f.sm, t >= 0 ? kTierColor[t] : RGB(0xAE, 0xB8, 0xC8)}}, x0 + S(38), ny + S(18), S(16), nameR);
+    runs(dc, {{!q.party.empty() ? L"In a party" : q.in_match ? L"In match" : !q.searching.empty() ? L"Searching " + q.searching : L"Online", g_f.sm, !q.party.empty() ? C_OK : q.in_match ? C_AMBER : C_OK}, {L" \u00B7 ", g_f.sm, C_DIM},
+              {t >= 0 ? kTierName[t] : L"No rank yet", g_f.sm, t >= 0 ? kTierColor[t] : RGB(0xAE, 0xB8, 0xC8)}}, x0 + S(38), ny + S(18), S(16), nameR);
     if (q.build) text(dc, kBuildName[q.build], RECT{x0 + S(38), ny + S(34), nameR, ny + S(50)}, g_f.sm, kBuildColor[q.build]);
-    if (q.in_match) {
+    if (q.in_match && !q.you) {
       RECT e = rc(eyeX, midY, S(20), S(24)); text(dc, kEye, e, g_f.icon, C_WATCH, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
       hit(e, A_PLAYER_WATCH, index);
     }
@@ -1004,7 +1382,7 @@ void live_bar(HDC dc, const Data& d, RECT p) {
   text(dc, views, rc(vx, cy - S(9), vw + 1, S(18)), g_f.body, C_DIM);
   text(dc, kEye, rc(vx - S(20), cy - S(9), S(16), S(18)), g_f.icon_small, C_DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
   const int namesR = vx - S(30);
-  auto side = [&](const std::vector<Side>& s) { for (const auto& q : s) { stock(dc, q.main, x, cy - S(10), 20); x += S(25); const int nw = width_of(dc, g_f.bold, q.name); text(dc, q.name, RECT{x, cy - S(10), std::min(namesR, x + nw + 1), cy + S(10)}, g_f.bold, C_TEXT); x += nw + S(8); } };
+  auto side = [&](const std::vector<Side>& s) { for (const auto& q : s) { stock(dc, q.main, x, cy - S(10), 20, q.name); x += S(25); const int nw = width_of(dc, g_f.bold, q.name); text(dc, q.name, RECT{x, cy - S(10), std::min(namesR, x + nw + 1), cy + S(10)}, g_f.bold, C_TEXT); x += nw + S(8); } };
   side(m.a); text(dc, L"vs", rc(x, cy - S(9), S(18), S(18)), g_f.sm, C_DIM); x += S(22); side(m.b);
   button(dc, w, L"Watch", true, A_LIVE_WATCH, 0, kEye);
 }
@@ -1031,6 +1409,36 @@ void place_code(RECT r) {
 void rooms_panel(HDC dc, const Data& d, RECT p) {
   frame(dc, p, C_PANEL, C_SEP, 10);
   const int x0 = p.left + S(14), x1 = p.right - S(14);
+  const auto room = launcher::room::current();
+  if (!room.code.empty() || !room.error.empty()) {
+    if (g_code) ShowWindow(g_code, SW_HIDE);
+    int y = p.top + S(14);
+    text(dc, wide(room.name.empty() ? "Room" : room.name), rc(x0, y, x1-x0, S(26)), g_f.bold, C_TEXT);
+    y += S(32);
+    text(dc, wide(std::string(launcher::room::variant_name(room.variant)) + "  " + room.code),
+         rc(x0, y, x1-x0, S(24)), g_f.body, C_DIM);
+    y += S(36);
+    for (const auto& member : room.members) {
+      text(dc, wide(member.second.name + (member.first == room.host ? " (host)" : "")),
+           rc(x0, y, x1-x0-S(70), S(24)), g_f.body, C_TEXT);
+      text(dc, member.second.ready ? L"Ready" : L"Checking", rc(x1-S(70), y, S(70), S(24)),
+           g_f.sm, member.second.ready ? C_OK : C_DIM);
+      y += S(30);
+    }
+    const std::string status = !room.error.empty() ? room.error : room.started ? "Arena open. Players can join using this room code."
+        : room.launching ? "Opening the host arena..." : room.connected ? "Waiting for players" : "Connecting to YouGame...";
+    text(dc, wide(status), rc(x0, y+S(10), x1-x0, S(50)), g_f.body, room.error.empty() ? C_DIM : C_AMBER, DT_WORDBREAK);
+    y += S(74);
+    int x = x0;
+    if (room.hosting() && !room.started) {
+      button(dc, rc(x,y,S(90),S(30)), L"Start", room.can_start(), room.can_start() ? A_ROOM_START : -1);
+      x += S(100);
+    }
+    button(dc, rc(x,y,S(90),S(30)), L"Invite", false, A_ROOM_INVITE); x += S(100);
+    button(dc, rc(x,y,S(90),S(30)), L"Copy code", false, A_ROOM_COPY);
+    button(dc, rc(x0,y+S(40),S(90),S(30)), L"Leave", false, A_ROOM_LEAVE);
+    return;
+  }
   int x = x0; const int ty = p.top + S(10);
   const std::wstring tabs[2] = {L"Public rooms" + (d.known ? L" " + std::to_wstring(d.rooms.size()) : L""), L"Live games" + (d.known ? L" " + std::to_wstring(d.live.size()) : L"")};
   for (int i = 0; i < 2; ++i) {
@@ -1054,6 +1462,17 @@ void rooms_panel(HDC dc, const Data& d, RECT p) {
     RECT pub = rc(x1 - segW, y, (segW - S(6)) / 2, S(30)), pri = rc(pub.right + S(6), y, (segW - S(6)) / 2, S(30));
     button(dc, pub, L"Public", g_public, A_PUBLIC); button(dc, pri, L"Private", !g_public, A_PRIVATE, 0, kLock);
     y += S(38);
+    // Your lobby in the game, on top (owner 12-01: the same lobby, the same info, in the launcher and the game).
+    if (const GameLobby lobby = game_lobby(); lobby.active) {
+      std::wstring who;
+      for (const auto& m : lobby.members) who += (who.empty() ? L"" : L", ") + wide(m);
+      text(dc, wide(lobby.name) + L" \u00B7 Code " + wide(lobby.short_code), rc(x0, y, x1 - x0, S(20)), g_f.bold, C_OK);
+      text(dc, who + (lobby.inviting.empty() ? L"" : L" \u00B7 Inviting " + wide(lobby.inviting)) +
+                   (lobby.status.empty() ? L"" : L" \u00B7 " + wide(lobby.status)),
+           rc(x0, y + S(20), x1 - x0, S(18)), g_f.sm, C_DIM);
+      y += S(44);
+      fill(dc, rc(x0, y - S(4), x1 - x0, 1), C_SEP);
+    }
     button(dc, rc(x0, y, S(108), S(30)), L"Create room", true, A_CREATE);
     y += S(40);
     if (!d.known) {
@@ -1075,6 +1494,11 @@ void rooms_panel(HDC dc, const Data& d, RECT p) {
       int ix = x0; for (int c : r.members) { stock(dc, c, ix, cy - S(7), 14); ix += S(14); }
       text(dc, r.name, RECT{nx, cy - S(17), mx - S(8), cy}, g_f.bold, C_TEXT);
       std::vector<Run> sub = {{r.host, g_f.sm, C_DIM}};
+      {   // its short code, the same as the game's Lobbies page shows (owner 12-01: "visible lobby code")
+        std::string narrow; for (wchar_t w : r.code) narrow += w < 128 ? (char)w : '?';
+        const std::string s3 = lobby_code::short_code(narrow);
+        if (!s3.empty()) { sub.push_back({L" \u00B7 Code ", g_f.sm, C_DIM}); sub.push_back({std::wstring(s3.begin(), s3.end()), g_f.sm, C_TEXT}); }
+      }
       if (r.build) { sub.push_back({L" \u00B7 ", g_f.sm, C_DIM}); sub.push_back({kBuildName[r.build], g_f.sm, kBuildColor[r.build]}); }
       runs(dc, sub, nx, cy + S(1), S(16), mx - S(8));
       const wchar_t* mode = r.mode == 0 ? L"1v1" : r.mode == 1 ? L"Teams" : L"FFA";
@@ -1122,7 +1546,7 @@ void rooms_panel(HDC dc, const Data& d, RECT p) {
       const wchar_t* kinds[4] = {L"Ranked", L"Unranked", L"2v2", L"Tournament"};
       const int kw = chip_w(dc, kinds[m.kind], g_f.tiny), kx = vx - S(10) - kw;
       int lx = x0; const int ly = y + S(9);
-      auto side = [&](const std::vector<Side>& s) { for (const auto& q : s) { stock(dc, q.main, lx, ly, 18); lx += S(22); const int nw = width_of(dc, g_f.bold, q.name); text(dc, q.name, RECT{lx, ly, std::min(kx - S(8), lx + nw + 1), ly + S(18)}, g_f.bold, C_TEXT); lx += nw + S(8); } };
+      auto side = [&](const std::vector<Side>& s) { for (const auto& q : s) { stock(dc, q.main, lx, ly, 18, q.name); lx += S(22); const int nw = width_of(dc, g_f.bold, q.name); text(dc, q.name, RECT{lx, ly, std::min(kx - S(8), lx + nw + 1), ly + S(18)}, g_f.bold, C_TEXT); lx += nw + S(8); } };
       side(m.a); text(dc, L"vs", rc(lx, ly, S(16), S(18)), g_f.sm, C_DIM); lx += S(20); side(m.b);
       int dx = x0; const int dy = y + S(33);
       if (m.build) { const int bw = chip_w(dc, kBuildName[m.build], g_f.tiny); chip(dc, rc(dx, dy, bw, S(16)), kBuildName[m.build], RGB(0x3A, 0x26, 0x2A), kBuildColor[m.build], g_f.tiny); dx += bw + S(6); }
@@ -1157,8 +1581,9 @@ void paint(HDC target) {
   const Data d = data();
   header(dc, d, W);
   const int top = S(68), bottom = H - S(18), leftW = S(276), gap = S(14);
-  online_list(dc, d, RECT{S(22), top, S(22) + leftW, bottom});
-  const int rx0 = S(22) + leftW + gap, rx1 = W - S(22);
+  const int sidebar = W - S(22) - leftW;
+  online_list(dc, d, RECT{sidebar, top, W-S(22), bottom});
+  const int rx0 = S(22), rx1 = sidebar - gap;
   int y = top;
   if (d.known && !d.live.empty()) { live_bar(dc, d, RECT{rx0, y, rx1, y + S(50)}); y += S(50) + gap; }
   queues(dc, d, RECT{rx0, y, rx1, y + (d.known ? S(72) : S(56))}); y += (d.known ? S(72) : S(56)) + gap;
@@ -1194,19 +1619,52 @@ void act(int a, int arg) {
     case A_PUBLIC: g_public = true; break;
     case A_PRIVATE: g_public = false; break;
     case A_PLAY: if (repeat_press()) return; if (g_cb.play) g_cb.play(arg); return;
-    case A_CREATE:   // the game opens rooms (YouGame's Friends lobby): start it, public or private as picked
+    case A_ROOM_START: launcher::room::start(); return;
+    case A_ROOM_INVITE: launcher::room::invite(); return;
+    case A_ROOM_LEAVE: launcher::room::leave(); return;
+    case A_ROOM_COPY: {
+      const auto room = launcher::room::current();
+      const std::wstring value = wide(room.code);
+      if (OpenClipboard(g_window)) {
+        HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (value.size()+1)*sizeof(wchar_t));
+        if (memory) { void* data = GlobalLock(memory); memcpy(data,value.c_str(),(value.size()+1)*sizeof(wchar_t));
+          GlobalUnlock(memory); EmptyClipboard(); if (!SetClipboardData(CF_UNICODETEXT,memory)) GlobalFree(memory); }
+        CloseClipboard();
+      }
+      return;
+    }
+    case A_CREATE:
       if (repeat_press()) return;
-      if (g_cb.play) g_cb.play(g_public ? 3 : 4);
-      toast(L"Starting the game: open Online, then Friends, to open your room."); return;
+      create_room(g_public); return;
     case A_CODE_JOIN: case A_ROOM: {   // YouGame's own invite link: YouGame starts the game into that room
       std::wstring code;
       if (a == A_ROOM && arg >= 0 && arg < (int)d.rooms.size()) code = d.rooms[arg].code;
+      // A lobby from the board (its code is the host's, NAME#123): the game goes to it, as its Lobbies page does.
+      if (a == A_ROOM && code.find(L'#') != std::wstring::npos) {
+        if (repeat_press()) return;
+        { std::lock_guard<std::mutex> lk(g_board_mx); g_join_lobby = std::string(code.begin(), code.end()); }
+        if (g_cb.play) g_cb.play(5);
+        toast(L"Starting the game..."); return;
+      }
       if (a == A_CODE_JOIN && g_code) { wchar_t b[32] = {}; GetWindowTextW(g_code, b, 31); code = b; }
-      if (code.empty()) { toast(L"Type a room code first."); return; }
+      if (code.empty()) { toast(L"Type a lobby code, a player code or a name first."); return; }
+      if (a == A_CODE_JOIN) {
+        // A lobby's 3-letter code, its creator's name, a friend's name or their player code (owner 12-01): that
+        // player's lobby, as Join on the board does.
+        std::string typed; for (wchar_t w : code) typed += w < 128 ? (char)w : '?';
+        const std::string host = resolve_name(typed);
+        if (!host.empty()) {
+          if (repeat_press()) return;
+          { std::lock_guard<std::mutex> lk(g_board_mx); g_join_lobby = host; }
+          if (g_cb.play) g_cb.play(5);
+          toast(L"Starting the game..."); return;
+        }
+        if (typed.size() <= 5) { toast(L"No lobby or player called " + code + L"."); return; }
+      }
       code = room_code(code);
       if (code.empty()) { toast(L"A room code is 6 to 12 letters or numbers."); return; }
       if (repeat_press()) return;
-      open_yougame(L"/g/" + wide(kSlug) + L"?room=" + code + L"&lobby=1"); toast(L"Opening room " + code + L" in YouGame..."); return;
+      join(code); return;
     }
     case A_LIVE_WATCH: case A_LIVE_ROW: {   // YouGame's own watch page for that match
       if (repeat_press()) return;
@@ -1234,6 +1692,7 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
       }
       return 0;
     }
+    case WM_DROPFILES: return SendMessageW(GetParent(w), WM_DROPFILES, wp, lp);   // the launcher's own handler
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(w, &ps); paint(dc); EndPaint(w, &ps); return 0; }
     case WM_PRINT: case WM_PRINTCLIENT: paint((HDC)wp); if (m == WM_PRINT && g_code && IsWindowVisible(g_code)) {
@@ -1276,6 +1735,45 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
+// What a player typed where a code goes (owner 12-01): a player code as it is; else a lobby's short code or its
+// creator's name on the board; else a name or a short code from the names the launchers share (code:<user>).
+// "" when nothing matches. Called from the bridge's thread (muResolve).
+std::string resolve_name(const std::string& input, bool* lobby) {
+  const std::string typed = lobby_code::typed_text(input);
+  if (lobby) *lobby = false;
+  if (lobby_code::is_connect_code(typed)) return typed;
+  const std::string f = lobby_code::fold(typed);
+  if (f.empty()) return {};
+  auto narrow = [](const std::wstring& w) { std::string o; for (wchar_t c : w) o += c < 128 ? (char)c : '?'; return o; };
+  {
+    std::lock_guard<std::mutex> lock(g_board_mx);
+    for (const Room& r : g_board) {
+      const std::string code = narrow(r.code);
+      if (code.empty()) continue;
+      if ((f.size() == 3 && lobby_code::short_code(code) == f) || lobby_code::fold(narrow(r.host)) == f) { if (lobby) *lobby = true; return code; }
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_mains_mx);
+  // Anyone in a lobby (owner 12-01): their name goes to that lobby, not to them.
+  if (auto it = g_member_lobby.find(f); it != g_member_lobby.end()) { if (lobby) *lobby = true; return it->second; }
+  if (auto it = g_name_codes.find(f); it != g_name_codes.end()) return it->second;
+  if (f.size() == 3)
+    for (const auto& [name, code] : g_name_codes) if (lobby_code::short_code(code) == f) return code;
+  return {};
+}
+std::string resolve_online_name(const std::string& typed, bool* lobby) {
+  if (const auto code = resolve_name(typed, lobby); !code.empty()) return code;
+  g_mains_dirty = true;
+  maybe_visit_mains(launcher::yougame::env().id == "staging", g_cb.version);
+  const auto until = GetTickCount64() + 10000;
+  while (g_mains_busy && GetTickCount64() < until) {
+    Sleep(50);
+    if (const auto code = resolve_name(typed, lobby); !code.empty()) return code;
+  }
+  return resolve_name(typed, lobby);
+}
+std::string code_access_token(bool force) { return code_access_token_impl(force); }
+
 void init(HWND owner, const Callbacks& callbacks) {
   g_owner = owner; g_cb = callbacks;
   if (!g_worker.joinable()) { g_worker = std::thread(work, callbacks.version); g_worker.detach(); }
@@ -1294,11 +1792,11 @@ void open() {
   RECT client{}; GetClientRect(g_owner, &client);
   const int rail = MulDiv(190, GetDpiForWindow(g_owner), 96);
   if (!g_window) {
-    g_window = CreateWindowExW(0, L"MeleeUnlockedYouGameLobby", L"", WS_CHILD | WS_CLIPCHILDREN, rail, 0, client.right - rail, client.bottom,
+    g_window = CreateWindowExW(WS_EX_ACCEPTFILES, L"MeleeUnlockedYouGameLobby", L"", WS_CHILD | WS_CLIPCHILDREN, rail, 0, client.right - rail, client.bottom,
                                g_owner, nullptr, GetModuleHandleW(nullptr), nullptr);
     g_code = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, g_window, nullptr, GetModuleHandleW(nullptr), nullptr);
     fonts(); SendMessageW(g_code, WM_SETFONT, (WPARAM)g_f.body, FALSE);
-    SendMessageW(g_code, EM_SETCUEBANNER, TRUE, (LPARAM)L"Room code");
+    SendMessageW(g_code, EM_SETCUEBANNER, TRUE, (LPARAM)L"Code or name");
     SendMessageW(g_code, EM_LIMITTEXT, 16, 0);
     SetWindowSubclass(g_code, [](HWND e, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) -> LRESULT {
       // the launcher's dialog loop keeps Enter for itself unless the box asks for it
@@ -1330,11 +1828,260 @@ bool draw_avatar(HDC dc, const std::string& url, int x, int y, int px) {
   Gdiplus::Graphics g(dc); g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic); g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
   return g.DrawImage(pic.get(), Gdiplus::Rect(x, y, px, px), 0, 0, 64, 64, Gdiplus::UnitPixel) == Gdiplus::Ok;
 }
-void draw_stock(HDC dc, int main, int x, int y, int px) {
+void draw_stock(HDC dc, int main, int x, int y, int px, const std::wstring& name) {
+  if (main < 0 && !name.empty()) {   // the name's letter on its own colour, as stock() draws it (px is pixels here)
+    static const COLORREF kHues[8] = {RGB(0xE0, 0x5A, 0x4E), RGB(0xE8, 0x9B, 0x3A), RGB(0xC9, 0xB0, 0x2E), RGB(0x4F, 0xB5, 0x6A),
+                                      RGB(0x36, 0xA9, 0xB8), RGB(0x4C, 0x7F, 0xE0), RGB(0x8E, 0x63, 0xD9), RGB(0xD0, 0x5C, 0xA8)};
+    unsigned h = 2166136261u;
+    for (wchar_t c : name) h = (h ^ (unsigned)towlower(c)) * 16777619u;
+    HBRUSH b = CreateSolidBrush(kHues[h % 8]); HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, x, y, x + px, y + px); SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(b);
+    wchar_t first = 0;
+    for (wchar_t c : name) if (iswalnum(c)) { first = towupper(c); break; }
+    if (first) {
+      HFONT f = CreateFontW(-std::max(9, px * 11 / 20), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+      HGDIOBJ of = SelectObject(dc, f); SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
+      RECT r{x, y, x + px, y + px}; const wchar_t one[2] = {first, 0};
+      DrawTextW(dc, one, 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX); SelectObject(dc, of); DeleteObject(f);
+    }
+    return;
+  }
   if (main < 0) { HBRUSH b = CreateSolidBrush(RGB(0x2B, 0x36, 0x52)); HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, GetStockObject(NULL_PEN)); Ellipse(dc, x, y, x + px, y + px); SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(b); return; }
   if (HICON i = stock_icon(main, px)) DrawIconEx(dc, x, y, i, px, px, 0, nullptr, DI_NORMAL);
 }
 int tier_of_rating(int rating) { return tier_of(rating); }
+// Owner 11-29: "add dev tag to my name", "only for me, nobody can spoof my username": YouGame's own username for
+// the row (unique, from YouGame's server: Player::code), never the display name a player chooses.
+namespace {
+enum TagStyle { TAG_RAINBOW_TEXT = 5, TAG_RAINBOW_OUTLINE = 6, TAG_SHINE = 7, TAG_RAINBOW_SOFT = 14, TAG_PURPLE_PINK = 15,
+                TAG_RAINBOW_CAPSULE = 68, TAG_SPIN_BORDER = 86, TAG_RED = 100, TAG_HEART_PURPLE = 123, TAG_PURPLE_RAINBOW_GEAR = 207,
+                TAG_RED_SHINE = 300 };
+// Holders by the SHA-256 of "mu-tag:" + their lowercase YouGame username: the tag cannot be taken by a display
+// name, and the public source names nobody.
+struct TagHolder { const char* fingerprint; NameTag tag; };
+const TagHolder kTags[] = {
+  {"641a5b9b9a639d82d558c625c785cdec367c609fd1c0d0f63bae5dd980244c2b", {L"DEV", TAG_PURPLE_RAINBOW_GEAR}},   // his pick
+  {"51a0828c01ca3d10770cf08e83c4efdaf718c2b2b193fa974bd4c8e7495a6cff", {L"DEV", TAG_HEART_PURPLE}},   // her pick: heart, purple
+  {"4dbd726d7f4e024b9e8e0065a8ee7dfe633878f8ca7e5dc433eea5fb8135728f", {L"GOAT", TAG_RED_SHINE, RGB(0xFF, 0x4A, 0x4F)}},   // owner 12-01: red name, GOAT
+  {"14a296a12614c16011ae33bf856b54c33b0234a4b6ebf634ff00a7c9f2058c0a", {L"DEV", TAG_RED}},   // owner 12-01: DEV in YouGame red
+};
+std::string tag_fingerprint(const std::string& username) {
+  const std::string text = "mu-tag:" + username;
+  BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_HASH_HANDLE hash = nullptr; std::string out;
+  if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return out;
+  unsigned char bytes[32];
+  if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) >= 0) {
+    if (BCryptHashData(hash, (PUCHAR)text.data(), (ULONG)text.size(), 0) >= 0 && BCryptFinishHash(hash, bytes, sizeof bytes, 0) >= 0)
+      for (auto b : bytes) { out += "0123456789abcdef"[b >> 4]; out += "0123456789abcdef"[b & 15]; }
+    BCryptDestroyHash(hash);
+  }
+  BCryptCloseAlgorithmProvider(alg, 0);
+  return out;
+}
+std::string row_username(const Player& p) {
+  std::string u;
+  if (p.you) { std::lock_guard<std::mutex> lock(g_mains_mx); u = g_my_username; }
+  // Your own row signed in through the YouGame app may have no saved username (owner 11-29: no DEV on his own row):
+  // its name then. Only your own row, which only your own launcher shows; everyone else's by username.
+  if (u.empty() && p.you) u = narrow_ascii(p.name);
+  if (u.empty() && !p.you) u = narrow_ascii(p.code);
+  for (auto& c : u) c = (char)std::tolower((unsigned char)c);
+  return u;
+}
+}  // namespace
+const NameTag* tag_of(const Player& p) {
+  const std::string u = row_username(p);
+  if (u.empty()) return nullptr;
+  static std::mutex mx; static std::map<std::string, std::string> seen;   // username -> fingerprint (painted often)
+  std::string fp;
+  { std::lock_guard<std::mutex> lock(mx); auto it = seen.find(u); if (it != seen.end()) fp = it->second; else fp = seen[u] = tag_fingerprint(u); }
+  for (const auto& t : kTags) if (fp == t.fingerprint) return &t.tag;
+  return nullptr;
+}
+bool is_dev(const Player& p) { const NameTag* t = tag_of(p); return t && std::wcscmp(t->word, L"DEV") == 0; }
+
+// The tag's looks (owner 11-29 shortlist from the styles page, numbers as on that page). Each holder has one;
+// test runs show any with MELEE_LAUNCHER_TEST_TAG_STYLE, to put them side by side.
+namespace {
+int tag_style(int own) {
+  static const int s = [] {
+    if (std::getenv("MELEE_LAUNCHER_TEST")) if (const char* t = std::getenv("MELEE_LAUNCHER_TEST_TAG_STYLE")) return std::atoi(t);
+    return 0;
+  }();
+  return s ? s : own;
+}
+Gdiplus::Color argb(uint32_t rgb, int a = 255) { return Gdiplus::Color((BYTE)a, (BYTE)(rgb >> 16), (BYTE)(rgb >> 8), (BYTE)rgb); }
+void tag_path(Gdiplus::GraphicsPath& p, float x, float y, float w, float h, float r) {
+  const float d = std::min({r * 2, w, h});
+  if (d <= 0.5f) { p.AddRectangle(Gdiplus::RectF(x, y, w, h)); return; }
+  p.AddArc(x, y, d, d, 180, 90); p.AddArc(x + w - d, y, d, d, 270, 90);
+  p.AddArc(x + w - d, y + h - d, d, d, 0, 90); p.AddArc(x, y + h - d, d, d, 90, 90); p.CloseFigure();
+}
+// A horizontal band of colours repeating every `period` px, slid by `shift` px (the CSS flowing gradients).
+std::unique_ptr<Gdiplus::LinearGradientBrush> band(const uint32_t* cols, int n, float x, float period, float shift) {
+  auto br = std::make_unique<Gdiplus::LinearGradientBrush>(Gdiplus::PointF(x, 0), Gdiplus::PointF(x + period, 0), argb(cols[0]), argb(cols[n - 1]));
+  std::vector<Gdiplus::Color> c(n); std::vector<Gdiplus::REAL> at(n);
+  for (int i = 0; i < n; ++i) { c[i] = argb(cols[i]); at[i] = (Gdiplus::REAL)i / (n - 1); }
+  br->SetInterpolationColors(c.data(), at.data(), n);
+  br->SetWrapMode(Gdiplus::WrapModeTile);
+  br->TranslateTransform(-shift, 0, Gdiplus::MatrixOrderAppend);
+  return br;
+}
+const uint32_t kRainbow[] = {0xFF5F6D, 0xFFC371, 0xF9F871, 0x5EE7A0, 0x5BC0FF, 0xA17BFF, 0xFF5FD2, 0xFF5F6D};
+uint32_t mixc(uint32_t a, uint32_t b, double t) {
+  auto ch = [&](int s) { return (uint32_t)std::lround(((a >> s) & 255) + ((((b >> s) & 255) - (double)((a >> s) & 255)) * t)) << s; };
+  return ch(16) | ch(8) | ch(0);
+}
+}  // namespace
+bool tag_animating() { return true; }   // every shortlisted look moves
+double tag_lead(const NameTag& t, double h) {
+  const int s = tag_style(t.style);
+  return s == TAG_HEART_PURPLE || s == TAG_PURPLE_RAINBOW_GEAR ? h * 0.72 : 0;
+}
+bool tag_beside_badge() {
+  static const bool b = [] {
+    if (std::getenv("MELEE_LAUNCHER_TEST")) if (const char* t = std::getenv("MELEE_LAUNCHER_TEST_TAG_PLACE")) return std::strcmp(t, "badge") == 0;
+    return false;
+  }();
+  return b;
+}
+void draw_tag(HDC dc, RECT r, const NameTag& nt, HFONT f, COLORREF bgc) {
+  using namespace Gdiplus;
+  const wchar_t* tag = nt.word;
+  const int style = tag_style(nt.style);
+  const float x = (float)r.left, y = (float)r.top, w = (float)(r.right - r.left), h = (float)(r.bottom - r.top);
+  const double t = (double)(GetTickCount64() % 3600000ull) / 1000.0;
+  const uint32_t bg = (uint32_t)GetRValue(bgc) << 16 | (uint32_t)GetGValue(bgc) << 8 | GetBValue(bgc);
+  const uint32_t purple = 0x9363D6;
+  const float rad = style == TAG_RAINBOW_CAPSULE ? h / 2 : h * 0.29f, edge = std::max(1.0f, h / 9.5f);
+  Graphics g(dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf);
+  g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+  GraphicsPath outer; tag_path(outer, x, y, w, h, rad);
+  GraphicsPath ring; tag_path(ring, x + edge / 2, y + edge / 2, w - edge, h - edge, std::max(0.0f, rad - edge / 2));   // an outline's centre line
+  std::unique_ptr<Brush> text(new SolidBrush(argb(0xE8DCFF)));
+  switch (style) {
+    case TAG_RAINBOW_TEXT: {   // no box: the word itself in a flowing rainbow
+      text = band(kRainbow, 8, x, w * 2, (float)std::fmod(t / 3.0, 1.0) * w * 2);
+      break;
+    }
+    case TAG_RAINBOW_OUTLINE: case TAG_RAINBOW_CAPSULE: {
+      auto br = band(kRainbow, 8, x, w * 2, (float)std::fmod(t / 3.0, 1.0) * w * 2);
+      Pen pen(br.get(), edge); g.DrawPath(&pen, &ring);
+      break;
+    }
+    case TAG_PURPLE_RAINBOW_GEAR: {
+      // His pick (page 7): a purple-leaning rainbow drifting (4 s) and a turning gear. Every 45 s window may, for its
+      // last 8 s, blend into page 10 (a gold flash), 5 (the soft full rainbow) or 6 (the plain purple rainbow); about
+      // one window in six sweeps a shine once (owner: "an extremely rare shine", never constant).
+      static const uint32_t base[8] = {0x7B4FD0, 0xA855FF, 0xFF5FD2, 0x5BC0FF, 0xA855FF, 0x7B4FD0, 0xA855FF, 0x7B4FD0};
+      static const uint32_t gold[8] = {0x7B4FD0, 0xA17BFF, 0xFF5FD2, 0xFFC371, 0xFFE08A, 0xA17BFF, 0x7B4FD0, 0x7B4FD0};
+      static const uint32_t soft[8] = {0xF07C86, 0xFFCE8C, 0xF5F38E, 0x83E8B4, 0x7FCBFF, 0xB497FF, 0xFF7FDB, 0xF07C86};
+      static const uint32_t plain[8] = {0x7B4FD0, 0xA855FF, 0xFF5FD2, 0x5BC0FF, 0xA855FF, 0x7B4FD0, 0xA855FF, 0x7B4FD0};
+      const uint64_t win = (uint64_t)(t / 45.0);
+      uint64_t hsh = win * 0x9E3779B97F4A7C15ull; hsh ^= hsh >> 29; hsh *= 0xBF58476D1CE4E5B9ull; hsh ^= hsh >> 32;
+      const double in_win = std::fmod(t, 45.0);
+      const uint32_t* alt = (hsh % 3 == 0) ? gold : (hsh % 3 == 1) ? soft : plain;
+      double k = 0;   // how far into the other look: up over 1.5 s, held, down over 1.5 s
+      if (hsh % 4 != 3 && in_win >= 37.0) k = in_win < 38.5 ? (in_win - 37.0) / 1.5 : in_win > 43.5 ? (45.0 - in_win) / 1.5 : 1.0;
+      uint32_t cols[8];
+      for (int i = 0; i < 8; ++i) cols[i] = mixc(base[i], alt[i], k);
+      auto br = band(cols, 8, x, w * 2, (float)std::fmod(t / 4.0, 1.0) * w * 2);
+      g.FillPath(br.get(), &outer);
+      const double ph = in_win >= 20.0 && in_win < 21.2 && (hsh >> 8) % 6 == 0 ? (in_win - 20.0) / 1.2 : -1;
+      if (ph >= 0) {
+        const double sweep = ph;
+        const float bw = w * 0.4f, bx = x - w * 0.6f + (float)sweep * w * 1.9f;
+        LinearGradientBrush shine(PointF(bx, 0), PointF(bx + bw, 0), argb(0xFFFFFF, 0), argb(0xFFFFFF, 0));
+        const Color c[3] = {argb(0xFFFFFF, 0), argb(0xFFFFFF, 150), argb(0xFFFFFF, 0)}; const REAL at[3] = {0, 0.5f, 1};
+        shine.SetInterpolationColors(c, at, 3);
+        Region clip(&outer); g.SetClip(&clip); g.FillRectangle(&shine, bx, y, bw, h); g.ResetClip();
+      }
+      // The gear: one turn every 2.4 s, drawn as a glyph (Segoe UI Symbol) about its own centre.
+      const float gs = h * 0.78f, gx = x + h * 0.30f + h * 0.18f, gy = y + h * 0.5f;
+      FontFamily sym(L"Segoe UI Symbol");
+      Font gear_font(&sym, gs, FontStyleRegular, UnitPixel);
+      StringFormat cf; cf.SetAlignment(StringAlignmentCenter); cf.SetLineAlignment(StringAlignmentCenter);
+      const GraphicsState saved = g.Save();
+      g.TranslateTransform(gx, gy); g.RotateTransform((REAL)std::fmod(t / 2.4 * 360.0, 360.0));
+      SolidBrush gear_ink(argb(0x1B1424));
+      g.DrawString(L"\u2699", -1, &gear_font, RectF(-gs, -gs, gs * 2, gs * 2), &cf, &gear_ink);
+      g.Restore(saved);
+      text.reset(new SolidBrush(argb(0x1B1424)));
+      break;
+    }
+    case TAG_SHINE: {   // soft purple, a white sweep every 2.6 s
+      SolidBrush fill(argb(mixc(bg, purple, 0.32))); g.FillPath(&fill, &outer);
+      const double ph = std::fmod(t / 2.6, 1.0);
+      if (ph > 0.6) {
+        const float bw = w * 0.4f, bx = x - w * 0.6f + (float)((ph - 0.6) / 0.4) * w * 1.9f;
+        LinearGradientBrush shine(PointF(bx, 0), PointF(bx + bw, 0), argb(0xFFFFFF, 0), argb(0xFFFFFF, 0));
+        const Color c[3] = {argb(0xFFFFFF, 0), argb(0xFFFFFF, 140), argb(0xFFFFFF, 0)}; const REAL at[3] = {0, 0.5f, 1};
+        shine.SetInterpolationColors(c, at, 3);
+        Region clip(&outer); g.SetClip(&clip); g.FillRectangle(&shine, bx, y, bw, h); g.ResetClip();
+      }
+      text.reset(new SolidBrush(argb(0xD6BFFF)));
+      break;
+    }
+    case TAG_RAINBOW_SOFT: {   // the rainbow as the fill, slow, dark text
+      auto br = band(kRainbow, 8, x, w * 2, (float)std::fmod(t / 6.0, 1.0) * w * 2);
+      g.FillPath(br.get(), &outer); SolidBrush veil(argb(bg, 38)); g.FillPath(&veil, &outer);
+      text.reset(new SolidBrush(argb(0x1B1424)));
+      break;
+    }
+    case TAG_PURPLE_PINK: {    // purple to pink, drifting back and forth (owner: "if it was a bit animated")
+      const uint32_t pp[] = {0x7B4FD0, 0xD46BC3, 0x7B4FD0};
+      auto br = band(pp, 3, x, w * 2, (float)std::fmod(t / 4.0, 1.0) * w * 2);
+      g.FillPath(br.get(), &outer);
+      text.reset(new SolidBrush(argb(0xFFF2FB)));
+      break;
+    }
+    case TAG_HEART_PURPLE: {   // violet to electric purple, a pink heart that beats (1.4 s), light letters
+      LinearGradientBrush br(PointF(x, 0), PointF(x + w, 0), argb(0x7C3AED), argb(0xA855FF));
+      g.FillPath(&br, &outer);
+      const double ph = std::fmod(t / 1.4, 1.0);
+      const double k = ph < 0.15 ? 1 + 0.25 * ph / 0.15 : ph < 0.30 ? 1.25 - 0.25 * (ph - 0.15) / 0.15
+                     : ph < 0.45 ? 1 + 0.15 * (ph - 0.30) / 0.15 : ph < 0.60 ? 1.15 - 0.15 * (ph - 0.45) / 0.15 : 1.0;
+      const float hs = (float)(h * 0.42 * k), cx = x + h * 0.30f + h * 0.18f, cy = y + h * 0.53f;
+      GraphicsPath heart;   // two lobes and a point, centred on cx, cy
+      heart.AddBezier(PointF(cx, cy + hs * 0.55f), PointF(cx - hs * 0.9f, cy - hs * 0.05f), PointF(cx - hs * 0.55f, cy - hs * 0.75f), PointF(cx, cy - hs * 0.30f));
+      heart.AddBezier(PointF(cx, cy - hs * 0.30f), PointF(cx + hs * 0.55f, cy - hs * 0.75f), PointF(cx + hs * 0.9f, cy - hs * 0.05f), PointF(cx, cy + hs * 0.55f));
+      heart.CloseFigure();
+      SolidBrush pink(argb(0xFF8FD0)); g.FillPath(&pink, &heart);
+      text.reset(new SolidBrush(argb(0xFFE3F6)));
+      break;
+    }
+    case TAG_RED_SHINE: {   // owner 12-01: red, a light sweeping across it, white letters
+      LinearGradientBrush br(PointF(0, y), PointF(0, y + h), argb(0xFF5A5F), argb(0xB81E25));
+      g.FillPath(&br, &outer);
+      const REAL sx = x - h + (REAL)std::fmod(t * 0.6, 1.6) / 1.6f * (w + 2 * h);   // the shine's left edge
+      const PointF band_pts[4] = {PointF(sx, y + h), PointF(sx + h * 0.5f, y), PointF(sx + h * 1.2f, y), PointF(sx + h * 0.7f, y + h)};
+      GraphicsPath band; band.AddPolygon(band_pts, 4);
+      Region clip(&outer); g.SetClip(&clip);
+      SolidBrush glint(Color(110, 255, 255, 255)); g.FillPath(&glint, &band);
+      g.ResetClip();
+      text.reset(new SolidBrush(argb(0xFFFFFF)));
+      break;
+    }
+    case TAG_RED: {   // YouGame red, dark letters
+      LinearGradientBrush br(PointF(0, y), PointF(0, y + h), argb(0xF0484B), argb(0xC8262C));
+      g.FillPath(&br, &outer);
+      text.reset(new SolidBrush(argb(0x1F0607)));
+      break;
+    }
+    case TAG_SPIN_BORDER: default: {   // a turning purple / pink / blue edge
+      LinearGradientBrush br(RectF(x, y, w, h), argb(purple), argb(0x5BC0FF), (REAL)std::fmod(t * 120.0, 360.0));
+      const Color c[4] = {argb(purple), argb(0xFF8FD0), argb(0x5BC0FF), argb(purple)}; const REAL at[4] = {0, 0.35f, 0.7f, 1};
+      br.SetInterpolationColors(c, at, 4);
+      Pen pen(&br, edge); g.DrawPath(&pen, &ring);
+      break;
+    }
+  }
+  Font font(dc, f);
+  StringFormat fmt; fmt.SetAlignment(StringAlignmentCenter); fmt.SetLineAlignment(StringAlignmentCenter);
+  fmt.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
+  const float lead = (float)tag_lead(nt, h);
+  g.DrawString(tag, -1, &font, RectF(x + lead, y + h * 0.04f, w - lead, h), &fmt, text.get());
+}
 int my_tier(const Data& d) { return my_tier_of(d); }
 void draw_tier_badge(HDC dc, int tier, int x, int y, int px) { g_exact_px = true; badge(dc, tier, x, y, px); g_exact_px = false; }
 int source_state() { return lobby_state(); }
@@ -1348,54 +2095,253 @@ bool repeat_press() {
   static ULONGLONG last = 0; const ULONGLONG now = GetTickCount64();
   const bool repeat = last && now - last < 1000; if (!repeat) last = now; return repeat;
 }
+void refresh() { publish_view(); }
 void join(const std::wstring& code_in) {
+  if (code_in.find(L'#') != std::wstring::npos) {   // a lobby from the board (the host's code): the game goes to it
+    { std::lock_guard<std::mutex> lk(g_board_mx); g_join_lobby = std::string(code_in.begin(), code_in.end()); }
+    if (g_cb.play) g_cb.play(5);
+    return;
+  }
   const std::wstring code = room_code(code_in);
-  if (!code.empty()) open_yougame(L"/g/" + wide(kSlug) + L"?room=" + code + L"&lobby=1");
+  if (!code.empty()) {
+    launcher::room::open(std::string(code.begin(), code.end()), 0, false);
+    PostMessageW(g_owner, WM_APP+70, 0, 0);
+    open();
+  }
 }
 void watch(const std::wstring& code) { if (!code.empty()) open_yougame(L"/g/" + wide(kSlug) + L"/watch/" + code); }
-void create_room(bool is_public) { if (g_cb.play) g_cb.play(is_public ? 3 : 4); }
+// Create room: the game's own Lobby, the one its YouGame Friends screen opens on your code (owner 11-29: the same
+// lobby, the same name, everywhere). Public: listed on the board for what you pick, so it shows as "<you>'s lobby" in
+// every launcher and on the game's Lobbies page. Private: friends join by your code.
+int g_public_want = 0;
+int take_public_want() { return std::exchange(g_public_want, 0); }
+void create_room(bool is_public) {
+  // One click (owner 11-30: "creating room is clunky"): a public room opens at once as a free-for-all; the host
+  // changes what it plays inside the room. The old Free-for-all / 2v2 / 3v3 menu is kept below, unused.
+  int want = is_public ? 3 : 0;
+  if (false) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 3, L"Free-for-all");
+    AppendMenuW(menu, MF_STRING, 1, L"2v2");
+    AppendMenuW(menu, MF_STRING, 2, L"3v3");
+    POINT point{}; GetCursorPos(&point);
+    // The pressed-button look (1.0.48) acts on the press while holding the mouse: a menu opened then closed at once
+    // and Create room did nothing (player report 11-30). Let go of the mouse and be in front first.
+    ReleaseCapture();
+    if (g_owner) SetForegroundWindow(g_owner);
+    want = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, point.x, point.y, 0, g_owner, nullptr);
+    if (g_owner) PostMessageW(g_owner, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if (!want) return;
+  }
+  g_public_want = want;
+  if (g_cb.play) g_cb.play(6);
+}
 void play(int queue) { if (g_cb.play) g_cb.play(queue); }
 void open_yougame_page() { open_yougame(L"/g/" + wide(kSlug)); }
 void set_preview(bool on) { g_preview = on; if (g_window) InvalidateRect(g_window, nullptr, FALSE); }
 bool preview() { return g_preview; }
 void set_elo(bool on) { g_elo = on; if (g_window) InvalidateRect(g_window, nullptr, FALSE); }
+void set_seen_mains(std::map<std::string, int> seen) { std::lock_guard<std::mutex> lock(g_mains_mx); g_seen_mains = std::move(seen); }
+void set_playing_probe(std::function<int()> probe) { g_playing_probe = std::move(probe); }
+std::string g_challenge;   // play(7): the challenged player's code
+bool challenge(const std::string& username, std::wstring* say) {
+  const std::string code = resolve_name(username);
+  { std::lock_guard<std::mutex> lk(g_board_mx); g_challenge = code.find('#') != std::string::npos ? code : std::string(); }
+  if (g_cb.play) g_cb.play(7);
+  if (say) *say = code.find('#') != std::string::npos ? L"Starting the game: your lobby opens and they get an invite."
+                                                      : L"Starting the game with your lobby. Their code is not known here: they type your lobby code.";
+  return code.find('#') != std::string::npos;
+}
+std::string take_challenge() { std::lock_guard<std::mutex> lk(g_board_mx); return std::exchange(g_challenge, std::string()); }
+GameLobby game_lobby() {
+  static GameLobby cached;
+  static ULONGLONG at = 0;
+  if (GetTickCount64() - at < 1000) return cached;
+  at = GetTickCount64();
+  std::wstring file; { std::lock_guard<std::mutex> lk(g_board_mx); file = g_board_file; }
+  GameLobby out;
+  const size_t slash = file.find_last_of(L"\\/");
+  if (slash != std::wstring::npos) {
+    const std::filesystem::path path(file.substr(0, slash + 1) + L"lobby-now.json");
+    std::error_code ec;
+    const auto age = std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(path, ec);
+    std::ifstream f(path);
+    // Older than 10 s: the game that wrote it is gone (it rewrites the file every 3 s while a lobby is open).
+    const json j = f && !ec && age < std::chrono::seconds(10) ? json::parse(f, nullptr, false) : json();
+    if (j.is_object() && j.value("active", false)) {
+      out.active = true; out.hosting = j.value("hosting", false);
+      out.name = j.value("name", std::string()); out.code = j.value("code", std::string()); out.short_code = j.value("short", std::string());
+      out.inviting = j.value("inviting", std::string()); out.status = j.value("status", std::string());
+      if (j.count("members") && j["members"].is_array()) for (const auto& m : j["members"]) if (m.is_string()) out.members.push_back(m.get<std::string>());
+    }
+  }
+  cached = out;
+  return cached;
+}
+std::string take_join_lobby() { std::lock_guard<std::mutex> lk(g_board_mx); return std::exchange(g_join_lobby, std::string()); }
+void set_sign_in(std::function<void()> f) { g_cb.sign_in = std::move(f); }
+void set_board_file(const std::wstring& path) { std::lock_guard<std::mutex> lk(g_board_mx); g_board_file = path; }
 void set_my_main(int character, bool picked) {
   if (picked) { launcher::lobby::save_mains(character >= 0 && character < 26 ? std::vector<int>{character} : std::vector<int>{}); g_mains_dirty = true; }
-  else g_my_main = character >= 0 && character < 26 ? character : -1;
+  else { const int was = g_my_main; g_my_main = character >= 0 && character < 26 ? character : -1; if (was != g_my_main) g_mains_dirty = true; }
   if (g_window) InvalidateRect(g_window, nullptr, FALSE);
 }
 bool main_picked() { return !launcher::lobby::saved_mains().empty(); }
 int my_main() { const auto v = my_mains(); return v.empty() ? -1 : v.front(); }
-bool pick_main(HWND owner, POINT at) {
-  static const wchar_t* names[26] = {L"Captain Falcon", L"Donkey Kong", L"Fox", L"Mr. Game & Watch", L"Kirby", L"Bowser", L"Link", L"Luigi",
-    L"Mario", L"Marth", L"Mewtwo", L"Ness", L"Peach", L"Pikachu", L"Ice Climbers", L"Jigglypuff", L"Samus", L"Yoshi", L"Zelda", L"Sheik",
-    L"Falco", L"Young Link", L"Dr. Mario", L"Roy", L"Pichu", L"Ganondorf"};
-  std::vector<int> mains = launcher::lobby::saved_mains();
-  int order[26]; for (int i = 0; i < 26; ++i) order[i] = i;
-  std::sort(order, order + 26, [](int a, int b) { return wcscmp(names[a], names[b]) < 0; });
-  HMENU m = CreatePopupMenu();
-  AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Your mains (up to 3; the one you click is your picture)");
+// Your mains: a grid of the 26 character icons (owner 11-29: "choosable icons, up to 3, with outlines instead" of
+// the text menu). A click on an icon adds it as your picture (outlined gold); a click on a picked one takes it off;
+// the other picks are outlined blue. Up to 3. Saved on every click; Esc, Done or a click elsewhere closes it.
+namespace mains_grid {
+constexpr int kCols = 7, kCell = 48, kIcon = 34, kHead = 34, kFoot = 44, kPad = 10;
+const wchar_t* const kNames[26] = {L"Captain Falcon", L"Donkey Kong", L"Fox", L"Mr. Game & Watch", L"Kirby", L"Bowser", L"Link", L"Luigi",
+  L"Mario", L"Marth", L"Mewtwo", L"Ness", L"Peach", L"Pikachu", L"Ice Climbers", L"Jigglypuff", L"Samus", L"Yoshi", L"Zelda", L"Sheik",
+  L"Falco", L"Young Link", L"Dr. Mario", L"Roy", L"Pichu", L"Ganondorf"};
+int order[26];
+std::vector<int> mains;
+int hot = -1;   // grid index under the mouse; 100 Clear, 101 Done
+bool changed = false, done = false;
+int rows() { return (26 + kCols - 1) / kCols; }
+int width() { return S(kPad * 2 + kCols * kCell); }
+int height() { return S(kHead + rows() * kCell + kFoot); }
+RECT cell(int k) { return rc(S(kPad + (k % kCols) * kCell), S(kHead + (k / kCols) * kCell), S(kCell), S(kCell)); }
+RECT clear_box() { return rc(S(kPad), height() - S(kFoot - 6), S(84), S(28)); }
+RECT done_box() { return rc(width() - S(kPad + 84), height() - S(kFoot - 6), S(84), S(28)); }
+int hit_at(POINT pt) {
+  for (int k = 0; k < 26; ++k) { const RECT r = cell(k); if (PtInRect(&r, pt)) return k; }
+  RECT c = clear_box(); if (PtInRect(&c, pt)) return 100;
+  RECT d = done_box(); if (PtInRect(&d, pt)) return 101;
+  return -1;
+}
+void outline(HDC dc, RECT r, COLORREF c, float px) {
+  Gdiplus::Graphics g(dc); g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias); g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+  Gdiplus::GraphicsPath path;
+  const float in = px / 2;
+  round_path(path, r.left + in, r.top + in, (float)(r.right - r.left) - px, (float)(r.bottom - r.top) - px, (float)S(9));
+  Gdiplus::Pen pen(gcolor(c), px); g.DrawPath(&pen, &path);
+}
+void paint(HWND w, HDC wdc) {
+  RECT all; GetClientRect(w, &all);
+  HDC dc = CreateCompatibleDC(wdc); HBITMAP bm = CreateCompatibleBitmap(wdc, all.right, all.bottom); HGDIOBJ old = SelectObject(dc, bm);
+  SetBkMode(dc, TRANSPARENT);
+  fill(dc, all, RGB(0x1B, 0x22, 0x36));
+  HFONT head = make_font(14, FW_SEMIBOLD), body_font = make_font(12, FW_NORMAL), btn = make_font(12, FW_SEMIBOLD);
+  std::wstring title = L"Your mains";
+  title += mains.empty() ? L"   pick up to 3" : L"   " + std::to_wstring(mains.size()) + L" of 3";
+  text(dc, title, rc(S(kPad + 2), 0, width() - S(kPad * 2), S(kHead)), head, RGB(0xE6, 0xEA, 0xF2));
+  const COLORREF gold = RGB(0xF5, 0xC2, 0x42), blue = RGB(0x6D, 0x7F, 0xF5);
   for (int k = 0; k < 26; ++k) {
-    const int i = order[k]; const auto at_ = std::find(mains.begin(), mains.end(), i);
-    std::wstring label = names[i];
-    if (at_ == mains.begin() && !mains.empty()) label += L"   (picture)";
-    AppendMenuW(m, MF_STRING | (k && k % 13 == 0 ? MF_MENUBARBREAK : 0) | (at_ != mains.end() ? MF_CHECKED : 0), 100 + i, label.c_str());
+    const int ch = order[k]; const RECT r = cell(k);
+    const auto at_ = std::find(mains.begin(), mains.end(), ch);
+    const bool picked = at_ != mains.end(), picture = picked && at_ == mains.begin();
+    const RECT inner = rc(r.left + S(3), r.top + S(3), S(kCell - 6), S(kCell - 6));
+    if (picked || hot == k) fill(dc, inner, hot == k ? RGB(0x2E, 0x39, 0x5A) : RGB(0x26, 0x30, 0x4C), 9);
+    if (picked) outline(dc, inner, picture ? gold : blue, (float)S(2) + 0.5f);
+    stock(dc, ch, r.left + (S(kCell) - S(kIcon)) / 2, r.top + (S(kCell) - S(kIcon)) / 2, kIcon);
   }
-  AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(m, MF_STRING | (mains.empty() ? MF_GRAYED : 0), 99, L"Clear my mains");
-  const int pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, owner, nullptr);
-  DestroyMenu(m);
-  if (!pick) return false;
-  if (pick == 99) mains.clear();
-  else {
-    const int ch = pick - 100; const auto it = std::find(mains.begin(), mains.end(), ch);
-    if (it != mains.end()) mains.erase(it);                       // one of yours: off
-    else { mains.insert(mains.begin(), ch); if (mains.size() > 3) mains.resize(3); }   // new: your picture
+  const int name_of = hot >= 0 && hot < 26 ? order[hot] : (mains.empty() ? -1 : mains.front());
+  const std::wstring foot = name_of < 0 ? std::wstring(L"Gold: your picture") :
+      std::wstring(kNames[name_of]) + (!mains.empty() && name_of == mains.front() ? L" (your picture)" : L"");
+  const RECT c = clear_box(), d = done_box();
+  text(dc, foot, rc(c.right + S(8), c.top, d.left - c.right - S(16), c.bottom - c.top), body_font, RGB(0xAE, 0xB8, 0xC8),
+       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+  frame(dc, c, hot == 100 ? RGB(0x34, 0x40, 0x62) : RGB(0x26, 0x30, 0x4C), RGB(0x4A, 0x56, 0x78), 6);
+  text(dc, L"Clear", c, btn, mains.empty() ? RGB(0x6A, 0x74, 0x8A) : RGB(0xE6, 0xEA, 0xF2), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  frame(dc, d, hot == 101 ? RGB(0x7D, 0x8E, 0xFF) : RGB(0x63, 0x75, 0xF0), RGB(0x63, 0x75, 0xF0), 6);
+  text(dc, L"Done", d, btn, RGB(0xFF, 0xFF, 0xFF), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  DeleteObject(head); DeleteObject(body_font); DeleteObject(btn);
+  BitBlt(wdc, 0, 0, all.right, all.bottom, dc, 0, 0, SRCCOPY);
+  SelectObject(dc, old); DeleteObject(bm); DeleteDC(dc);
+}
+LRESULT CALLBACK mains_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+  switch (m) {
+    case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(w, &ps); paint(w, dc); EndPaint(w, &ps); return 0; }
+    case WM_PRINTCLIENT: paint(w, (HDC)wp); return 0;
+    case WM_TIMER:   // test runs: a picture of the grid, then it closes
+      KillTimer(w, 1);
+      {
+        RECT r; GetClientRect(w, &r);
+        BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = r.right; bi.bmiHeader.biHeight = -r.bottom;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+        HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen); void* px = nullptr;
+        HBITMAP bm = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &px, nullptr, 0);
+        if (bm && px) {
+          HGDIOBJ old = SelectObject(dc, bm); paint(w, dc); GdiFlush();
+          BITMAPFILEHEADER fh{}; fh.bfType = 0x4D42; fh.bfOffBits = sizeof fh + sizeof(BITMAPINFOHEADER);
+          fh.bfSize = fh.bfOffBits + r.right * r.bottom * 4;
+          std::ofstream out("mains-grid.bmp", std::ios::binary);
+          out.write((const char*)&fh, sizeof fh); out.write((const char*)&bi.bmiHeader, sizeof bi.bmiHeader);
+          out.write((const char*)px, (std::streamsize)r.right * r.bottom * 4);
+          SelectObject(dc, old);
+        }
+        if (bm) DeleteObject(bm);
+        DeleteDC(dc); ReleaseDC(nullptr, screen);
+      }
+      done = true; return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_MOUSEMOVE: {
+      const int h = hit_at(POINT{(short)LOWORD(lp), (short)HIWORD(lp)});
+      if (h != hot) { hot = h; InvalidateRect(w, nullptr, FALSE); }
+      TRACKMOUSEEVENT te{sizeof te, TME_LEAVE, w, 0}; TrackMouseEvent(&te);
+      return 0;
+    }
+    case WM_MOUSELEAVE: hot = -1; InvalidateRect(w, nullptr, FALSE); return 0;
+    case WM_LBUTTONDOWN: {
+      const int h = hit_at(POINT{(short)LOWORD(lp), (short)HIWORD(lp)});
+      if (h == 101) { done = true; return 0; }
+      if (h == 100) { if (!mains.empty()) { mains.clear(); changed = true; } }
+      else if (h >= 0) {
+        const int ch = order[h]; const auto it = std::find(mains.begin(), mains.end(), ch);
+        if (it != mains.end()) mains.erase(it);                                              // one of yours: off
+        else { mains.insert(mains.begin(), ch); if (mains.size() > 3) mains.resize(3); }   // new: your picture
+        changed = true;
+      }
+      if (h >= 0) {
+        launcher::lobby::save_mains(mains); g_mains_dirty = true;
+        if (g_window) InvalidateRect(g_window, nullptr, FALSE);
+        InvalidateRect(w, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_KEYDOWN: if (wp == VK_ESCAPE || wp == VK_RETURN) done = true; return 0;
+    case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) done = true; return 0;
   }
-  launcher::lobby::save_mains(mains); g_mains_dirty = true;
+  return DefWindowProcW(w, m, wp, lp);
+}
+}  // namespace mains_grid
+
+bool pick_main(HWND owner, POINT at) {
+  using namespace mains_grid;
+  for (int i = 0; i < 26; ++i) order[i] = i;
+  std::sort(order, order + 26, [](int a, int b) { return wcscmp(kNames[a], kNames[b]) < 0; });
+  mains = launcher::lobby::saved_mains();
+  hot = -1; changed = false; done = false;
+  static bool registered = false;
+  if (!registered) {
+    WNDCLASSW wc{}; wc.lpfnWndProc = mains_proc; wc.hInstance = GetModuleHandleW(nullptr); wc.hCursor = LoadCursor(nullptr, IDC_HAND);
+    wc.lpszClassName = L"MeleeUnlockedMains"; wc.style = CS_DROPSHADOW;
+    RegisterClassW(&wc); registered = true;
+  }
+  // Under the click, kept on its monitor.
+  MONITORINFO mi{sizeof mi}; GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mi);
+  int x = at.x - width() / 2, y = at.y + S(8);
+  if (y + height() > mi.rcWork.bottom) y = at.y - height() - S(8);
+  x = std::max<int>(mi.rcWork.left, std::min<int>(x, mi.rcWork.right - width()));
+  y = std::max<int>(mi.rcWork.top, y);
+  HWND w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"MeleeUnlockedMains", L"Your mains", WS_POPUP | WS_BORDER,
+                           x, y, width(), height(), owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+  if (!w) return false;
+  ShowWindow(w, SW_SHOW); SetForegroundWindow(w); SetFocus(w);
+  if (std::getenv("MELEE_LAUNCHER_TEST")) SetTimer(w, 1, 900, nullptr);   // test runs: capture_test_client after it draws
+  MSG msg;
+  while (!done && IsWindow(w) && GetMessageW(&msg, nullptr, 0, 0)) {
+    if (msg.message == WM_QUIT) { PostQuitMessage((int)msg.wParam); break; }
+    TranslateMessage(&msg); DispatchMessageW(&msg);
+  }
+  if (IsWindow(w)) DestroyWindow(w);
+  if (changed && g_cb.changed) g_cb.changed();
   if (g_window) InvalidateRect(g_window, nullptr, FALSE);
-  if (g_cb.changed) g_cb.changed();
-  return true;
+  return changed;
 }
 bool elo() { return g_elo; }
 void settings_changed() { if (g_cb.changed) g_cb.changed(); }
@@ -1413,7 +2359,26 @@ void open_code_link() { device::open_link(); }
 void friend_action(const std::string& username, bool accept, std::function<void(const std::wstring&)> done) {
   std::thread([username, accept, done] {
     const std::string token = device::token();
-    if (token.empty()) { start_code_sign_in(); done(L"Sign in with a YouGame code first: your browser is opening it."); return; }
+    if (token.empty()) {
+      // No code sign-in: the launcher's own YouGame sign-in sends it (YouGame's friendAction), no browser and no
+      // popup (owner 11-29: "add a friend natively through the launcher, don't open Chrome").
+      if (launcher::yougame::account().signed_in) {
+        try {
+          const json r = json::parse(launcher::yougame::sdk_request(json{{"type", "friendAction"}, {"action", accept ? "accept" : "add"},
+                                                                         {"username", username}}.dump(), g_cb.version, 15000), nullptr, false);
+          trace("friends: friendAction answered %d", r.is_object() ? 1 : 0);
+          g_reopened.store(true);
+          done(accept ? L"You're friends now." : L"Friend request sent.");
+        } catch (const std::exception& e) {
+          const std::string why = e.what();
+          done(why.empty() ? std::wstring(L"YouGame didn't take that. Try again.") : wide(why));
+        }
+        return;
+      }
+      if (g_cb.sign_in) g_cb.sign_in();   // the launcher's own sign-in window
+      done(L"Sign in to YouGame first: the sign-in window is open.");
+      return;
+    }
     const json body{{"action", accept ? "accept" : "request"}, {"username", username}};
     std::string out; const int st = https_req(L"POST", device::host(), L"/api/friends", body.dump(), L"Authorization: Bearer " + wide(token) + L"\r\n", &out, nullptr);
     trace("friends: status %d", st);

@@ -64,6 +64,7 @@ std::string g_dir;                 // the folder the launcher and the game are i
 std::string g_iso;
 bool g_save_replays = true;
 bool g_compress_replays = false;  // launcher.ini compressreplays=1: the game keeps earlier replays as .slpz
+bool g_yg_extension = true;       // launcher.ini ygextension=0: start the game without the YouGame extension (TheeOP 11-30)
 std::string g_replay_folder;      // launcher.ini replaydir=: where replays are saved; empty = <g_dir>/Replays
 bool g_replay_as_played = false;
 int g_replay_sort = 0;
@@ -95,6 +96,7 @@ void load_ini() {
     if (launcher::yougame::load_line(line)) continue;
     if (line.rfind("iso=", 0) == 0) g_iso = line.substr(4);
     else if (line == "savereplays=0") g_save_replays = false;
+    else if (line == "ygextension=0") g_yg_extension = false;
     else if (line == "compressreplays=1") g_compress_replays = true;
     else if (line.rfind("replaydir=", 0) == 0) g_replay_folder = line.substr(10);
     else if (line == "replayasplayed=1") g_replay_as_played = true;
@@ -108,6 +110,7 @@ void save_ini() {
   std::ofstream f(ini_path(), std::ios::trunc);
   f << "iso=" << g_iso << "\n";
   if (!g_save_replays) f << "savereplays=0\n";
+  if (!g_yg_extension) f << "ygextension=0\n";
   if (g_compress_replays) f << "compressreplays=1\n";
   if (!g_replay_folder.empty()) f << "replaydir=" << g_replay_folder << "\n";
   if (g_replay_as_played) f << "replayasplayed=1\n";
@@ -249,7 +252,10 @@ bool start_process(const std::vector<std::string>& argv) {
   // launcher's own, when there is one.
   const launcher::yougame::Account yg_account = launcher::yougame::account();
   const bool own_sign_in = yg_account.signed_in && !yg_account.app;
-  if (!own_sign_in) {
+  if (!own_sign_in && !g_yg_extension) {
+    // The switch below the YouGame line is off: the game starts without YouGame (Slippi and the by-code lobby only).
+    std::fprintf(stderr, "yougame: extension off: the game starts without YouGame\n");
+  } else if (!own_sign_in) {
     env_store.push_back("MELEE_YOUGAME_EXTENSION=1");
     std::fprintf(stderr, "yougame: the game uses the YouGame app's channel (%s)\n",
                  yg_account.app ? "connected through the app" : "not connected yet");
@@ -663,8 +669,31 @@ void yougame_line() {
   ImGui::TextColored(a.signed_in ? ImVec4(0.75f, 0.8f, 1, 1) : ImVec4(0.6f, 0.62f, 0.7f, 1), "%s", text.c_str());
   ImGui::SameLine();
   if (a.signed_in) {
-    if (ImGui::SmallButton("Disconnect##yg")) launcher::yougame::sign_out();
+    if (ImGui::SmallButton("Disconnect##yg")) { launcher::yougame::code_forget(); launcher::yougame::sign_out(); }
   } else if (ImGui::SmallButton("Connect##yg") && !g_yg_busy.exchange(true)) {
+    // Sign-in by code (owner 11-30): the launcher's own YouGame sign-in, the route Windows launchers use, so Linux
+    // players find everyone (YouGame keeps the YouGame app's players apart from launchers'). The code shows here and
+    // yougame.co/link opens with it filled in; approve there and this launcher is signed in for good.
+    { std::lock_guard<std::mutex> lock(g_yg_mutex); g_yg_status = "Asking YouGame for a code..."; }
+    std::thread([] {
+      const launcher::yougame::CodePrompt c = launcher::yougame::code_start();
+      if (!c.ok) {
+        { std::lock_guard<std::mutex> lock(g_yg_mutex); g_yg_status = "YouGame did not give a code (" + c.error + "). Try again."; }
+        g_yg_busy.store(false);
+        return;
+      }
+      { std::lock_guard<std::mutex> lock(g_yg_mutex);
+        g_yg_status = "Your code: " + c.user_code + "  Approve it at " + c.link + " (opened in your browser)."; }
+      if (!c.link.empty()) open_path(c.link);
+      std::string why;
+      const bool ok = launcher::yougame::code_wait(&why);
+      std::fprintf(stderr, "yougame: sign-in by code: %s\n", ok ? "signed in" : why.c_str());
+      { std::lock_guard<std::mutex> lock(g_yg_mutex); g_yg_status = ok ? "Connected." : "Not connected: " + why; }
+      g_yg_busy.store(false);
+    }).detach();
+  }
+  ImGui::SameLine();
+  if (!a.signed_in && ImGui::SmallButton("Use YouGame app##yg") && !g_yg_busy.exchange(true)) {
     // Linux signs in through the YouGame app (its channel in the session's runtime folder): the launcher
     // takes the account the app is signed in with, starting the app in its tray when it is installed.
     // Seimy's report 11-22: Connect did nothing on Linux.
@@ -686,11 +715,81 @@ void yougame_line() {
   }
   ImGui::SameLine();
   if (ImGui::SmallButton("Open YouGame")) open_path(launcher::yougame::game_page());
+  // As the Windows launcher's box (TheeOP 11-30: "please allow linux players to turn it off").
+  if (ImGui::Checkbox("Launch with YouGame extension", &g_yg_extension)) g_yg_save.store(true);
   {
     std::lock_guard<std::mutex> lock(g_yg_mutex);
     if (!g_yg_status.empty() && !a.signed_in) ImGui::TextWrapped("%s", g_yg_status.c_str());
   }
   if (g_yg_save.exchange(false)) save_ini();
+}
+
+// ---------------------------------------------------------------------------- updates
+bool g_update_prompted = false;   // the one yes/no per launch, as on Windows (refresh_updater)
+void update_row() {
+  using host::updater::State;
+  const State st = host::updater::state();
+  const bool choosing = host::updater::rollback_state() == host::updater::RollbackState::Downloading;
+  const std::string line = st == State::Checking ? std::string("Checking for updates...") : host::updater::message();
+  const ImVec4 colour = st == State::UpdateAvailable ? ImVec4(1, 0.8f, 0.4f, 1)
+                      : st == State::Failed && !host::updater::check_failed() ? ImVec4(1, 0.55f, 0.5f, 1)
+                      : st == State::Checking || st == State::Failed ? ImVec4(0.6f, 0.6f, 0.7f, 1) : ImVec4(0.5f, 0.9f, 0.6f, 1);
+  ImGui::TextColored(colour, "Version %s. %s", MELEE_PORT_VERSION, line.c_str());
+  const char* label = st == State::Failed ? "Retry" : st == State::UpdateAvailable ? "Update and restart"
+                    : st == State::Checking ? "Checking..." : st == State::Downloading || st == State::ReadyToInstall ? "Updating..."
+                    : "Check for updates";
+  ImGui::BeginDisabled(choosing || st == State::Checking || st == State::Downloading || st == State::ReadyToInstall);
+  if (ImGui::Button(label)) {
+    if (st == State::UpdateAvailable) host::updater::download_and_install();
+    else { g_update_prompted = false; host::updater::check(MELEE_PORT_VERSION); }   // a release found now asks again
+  }
+  ImGui::EndDisabled();
+}
+// One yes/no per launch when a newer release exists (the Windows launcher's words). Nothing installs without a Yes.
+void update_prompt() {
+  if (!g_update_prompted && host::updater::state() == host::updater::State::UpdateAvailable) {
+    g_update_prompted = true;
+    ImGui::OpenPopup("Update available");
+  }
+  if (!ImGui::BeginPopupModal("Update available", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+  ImGui::Text("Melee Unlocked %s is available (you have %s).", host::updater::latest_version().c_str(), MELEE_PORT_VERSION);
+  ImGui::Spacing();
+  ImGui::TextUnformatted("Update now? The game folder is updated in place; settings, saves and replays are kept.");
+  ImGui::Spacing();
+  ImGui::TextUnformatted("No keeps this version; the Update button stays on the Play page.");
+  ImGui::Spacing();
+  if (ImGui::Button("Yes", ImVec2(90, 0))) { host::updater::download_and_install(); ImGui::CloseCurrentPopup(); }
+  ImGui::SameLine();
+  if (ImGui::Button("No", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+  ImGui::EndPopup();
+}
+// --update: the same update without a window (a terminal, Steam Game Mode, a machine over SSH). Asks GitHub; with
+// a newer release, installs it the way the button does and restarts what was started (this command again, which
+// then finds itself up to date). Exit 0 when up to date or handing over to update.sh, 1 when it could not.
+int update_from_command_line() {
+  using host::updater::State;
+  std::string shown;
+  const auto say = [&] {
+    const std::string m = host::updater::message();
+    if (!m.empty() && m != shown) { std::printf("%s\n", m.c_str()); std::fflush(stdout); shown = m; }
+  };
+  host::updater::check(MELEE_PORT_VERSION);
+  while (host::updater::state() == State::Checking) { say(); std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+  say();
+  if (host::updater::state() != State::UpdateAvailable) {
+    const bool current = host::updater::state() == State::UpToDate;
+    host::updater::shutdown();
+    return current ? 0 : 1;
+  }
+  host::updater::download_and_install();
+  while (host::updater::state() == State::Downloading && !host::g_exit_requested.load()) {
+    say(); std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  host::updater::shutdown();
+  say();
+  if (!host::g_exit_requested.load()) return 1;
+  std::printf("Installing Melee Unlocked %s: it starts again when the files are in place.\n", host::updater::latest_version().c_str());
+  return 0;
 }
 
 void page_play() {
@@ -752,14 +851,9 @@ void page_play() {
     if (ImGui::Button("Default##replaydir")) { g_replay_folder.clear(); std::snprintf(folder, sizeof folder, "%s", replay_dir().c_str()); save_ini(); }
   }
   ImGui::Separator();
-  // Updates: the same release check the game's settings panel makes.
-  const auto state = host::updater::state();
-  ImGui::Text("Updates: %s", host::updater::message().c_str());
-  if (state == host::updater::State::UpdateAvailable) {
-    if (ImGui::Button(("Update to " + host::updater::latest_version()).c_str())) { host::updater::download_and_install(); }
-  } else if (state != host::updater::State::Checking && state != host::updater::State::Downloading) {
-    if (ImGui::Button("Check for updates")) host::updater::check(MELEE_PORT_VERSION);
-  }
+  // Updates, as on the Windows launcher's Play page: the version line and one button. Check for updates asks
+  // GitHub again; with a newer release found it is Update and restart (download, SHA-256 check, unpack, update.sh).
+  update_row();
   // What's new: each release's notes from GitHub (the same text as the release pages), newest first.
   const auto releases = host::updater::releases();
   if (!releases.empty() && ImGui::CollapsingHeader("What's new")) {
@@ -941,6 +1035,7 @@ int main(int argc, char** argv) {
   g_dir = exe_dir();
   host::g_log = std::fopen((g_dir + "/launcher.log").c_str(), "w");
   load_ini();
+  if (argc > 1 && std::strcmp(argv[1], "--update") == 0) return update_from_command_line();
   // Steam Game Mode: open the game directly with the saved ISO, CPU compatibility choice,
   // controller/card paths and replay preference, without creating a launcher window.
   if (argc > 1 && std::strcmp(argv[1], "--play") == 0) {
@@ -1130,6 +1225,7 @@ int main(int argc, char** argv) {
     }
     ImGui::EndChild();
     ImGui::TextDisabled("%s", status_text().c_str());
+    update_prompt();
     if (!g_crash_offer.empty()) ImGui::OpenPopup("Crash report");
     if (ImGui::BeginPopupModal("Crash report", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
       ImGui::TextUnformatted(g_crash_offer.c_str());

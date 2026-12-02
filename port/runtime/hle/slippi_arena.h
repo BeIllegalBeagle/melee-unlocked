@@ -28,6 +28,7 @@ namespace slippi::arena {
 // plays its matches on base+300+20*(games%10)+i. Every member is locked in with <character> (default Fox) as soon
 // as it is connected, since nobody presses Start in a test.
 bool set_test(const std::string& spec);
+void set_launcher_room(std::string code, bool hosting, std::string ready_file);
 bool test_mode();
 bool locks_in_itself();   // tests: the room locks pairs in with a random stage (test room or MELEE_TEST_ARENA_AUTOLOCK)
 // The online recording's code list (a watcher's live recording needs it; the feed does not carry it).
@@ -40,7 +41,17 @@ void set_friends_exit(std::function<void()> go);
 
 // ---- simulation thread ----
 void tick();                                                   // once a frame, any scene
+// Chat (chat.h): one of this game's chat_wire lines for everyone in the room (the host passes it on).
+void send_chat(const std::vector<uint8_t>& payload);
 void recording_event(const uint8_t* data, uint32_t size);     // the local recording, command byte first
+// A match of five or six online is not recorded: its start (the match's own tag, the rng offset) and its Game End
+// record alone (method, LRA-Start port, six placements) come from the match (slippi_online, source_host).
+void triples_started(uint32_t tag);
+void triples_ended(const uint8_t* record, uint32_t size);
+// The controller (the game's port, 0-3) this PC's couch player holds, -1 none: the match reads their pad there
+// (CMD_PROAI_SEAT). The online select's own controller, from the select (cmd CMD_ARENA_HAND): never a couch one.
+int couch_controller();
+void set_css_port(int port);
 void shutdown();
 
 // ---- the panel (UI thread) ----
@@ -51,12 +62,29 @@ enum class Act : uint8_t {
   RemoveBot = 11,                // this player's Pro AI leaves the room
   DirectProAi = 12,              // from a Direct game: a room with the opponent and this player's Pro AI
                                  // (arg its character, text[0] the pro); it proposes a free-for-all
+  Kick = 13,                     // the Lobby's host: remove member `arg`
+  SetKind = 14,                  // the Lobby's host: the next games are Ring `arg` (no vote)
+  // Couch players (owner 11-28), sent by the room itself from the extra controller's presses (couch_tick):
+  AddCouch = 15,                 // this PC's extra controller joins as its couch player, `arg` their first fighter
+  RemoveCouch = 16,              // this PC's couch player leaves the lobby
+  CouchPick = 17,                // this PC's couch player picks fighter `arg`, text[0] the colour
   OpenRoom = 20, AddCode = 21,   // the host's own (AddCode carries a connect code)
   LeaveRoom = 22,                // this player leaves the room (a host's room closes with it)
   JoinYouGame = 23,              // under YouGame: join the arena whose room code is text (an invite)
   FromFriends = 24,              // under YouGame, on the Friends lobby's select: to the online select, then a room
+  // The Lobby (YouGame with no app, by connect code; owner 11-27):
+  GoCode = 25,                   // go to the lobby of the player whose YouGame code is text (wherever they are)
+  InviteCode = 26,               // invite the player whose code is text to this lobby (they see it in their game)
+  JoinInvite = 27,               // go to the lobby of the invite waiting (View::invite_from)
+  SetPublic = 28,                // the Lobby's host: Looking for `arg` (0 off, 1 2v2, 2 3v3, 3 free-for-all) on the board
+  SeekPublic = 30,               // this player looks at the public Lobbies (the Join page opened): two minutes
+  Spectate = 31,                 // the select's HMN tab: this player switches between playing and spectating (watch())
+  PlayWithout = 32,              // the host: fighters not locked in go out to spectate, the next in line plays
 };
 void act(Act a, uint8_t arg = 0, const std::string& text = {});
+// A Direct search the player typed a code for under YouGame with no app: the Lobby also goes to that friend's lobby
+// (slippi_online start_find_match). Any thread.
+void note_direct_code(const std::string& code);
 
 struct View {
   bool active = false;      // in a room
@@ -69,7 +97,17 @@ struct View {
   std::string status;                       // one plain line: what this member's game is doing
   std::string notice;                       // a short-lived line beside the room tab (a full room), else empty
   uint16_t warming = 0;                     // who is warming up in Training (the warm-up room), a bit per member id
+  uint16_t ready = 0;                       // who is locked in on the select (the host's word), a bit per member id
   std::string direct_opponent;              // out of a room: the Direct opponent this player is connected to (Add Pro AI)
+  // The Lobby (YouGame with no app): this room is one; this player's own code (theirs to give out: any member's
+  // code brings a friend here); a friend's invite waiting (their name, else empty); a short line over the match too.
+  bool lobby = false;
+  std::string my_code;
+  std::string invite_from;
+  std::string toast;
+  std::string couch;        // this PC's extra controller: what it can do now ("press A on it", "left/right picks"), or empty
+  uint8_t looking_for = 0;  // the Lobby's host: what it is public for (Act::SetPublic), 0 private
+  std::string public_line, public_code;   // the first public Lobby with room for this player (Y joins it), or empty
 };
 View view();
 // Tests only (MELEE_TEST_ARENA_FIXTURE=<state>[:long]): view() answers a made-up room so the panel can
@@ -103,6 +141,7 @@ void set_css_hand(int16_t x10, int16_t y10);
 bool css_hand(float* x, float* y);   // false before the first report
 // The online select's mode with the hand (Matchmaking::OnlinePlayMode; -1 a game library that doesn't say).
 void set_css_mode(int mode);
+int css_mode();   // that mode, -1 not known (chat: Ranked's select has its rank block under the name)
 // Ranked or Unranked: no rooms there (they are a Direct feature; under YouGame, a YouGame Friends one), so no
 // ARENA tab or box (pc_settings.cpp).
 bool css_ranked_or_unranked();
@@ -130,6 +169,9 @@ bool pip_active();   // the two windows are laid out now (a small window is up)
 // side bar's button toggles it (any thread); watch_layout says how it shows now: 0 no match window,
 // 1 small, 2 big with this game small, 3 in its own window (this game as it is).
 void toggle_watch_layout();
+// Picture in picture + warm up (owner 11-28): the match small and this game to Training against Fight a pro's Fox AI
+// (native_practice::submit_warmup_pro). Any thread.
+void pip_and_warm_up();
 int watch_layout();
 // The Arena panel's right side bar card on the select: its bottom, a share of the window's height
 // (said each frame it is drawn). The small window sits under it there.
@@ -157,4 +199,20 @@ WarmupInfo warmup_info();
 // The member's last few log-worthy events, for hidden runs (also in the log as "arena: ...").
 std::vector<std::string> recent_events();
 
+// The couch pair's Doubles fallback (yougame::take_doubles_fallback): once this player's own Lobby is open on the
+// select, pair: Player 2's controller joins it and it lists itself Looking for 2v2; alone: the first public 2v2 with
+// room is joined, else after 15 s this Lobby lists itself.
+void public_2v2_fallback(bool pair);
+// The online menu's Lobbies page (owner 11-29: lobbies first, on the menu's own plates). While it is shown the board
+// of public Lobbies is open (side room 2, nobody's Lobby needed); browse_public() returns what listed itself in the
+// last 10 s, browse_stop() closes it. join_when_open(code): once this player's own Lobby is open on the YouGame
+// Friends select, it goes to that Lobby (as Y on the Join page does).
+struct BoardLobby { std::string code, name; uint8_t want = 0, players = 0, size = 0; };
+std::vector<BoardLobby> browse_public();
+void browse_stop();
+void join_when_open(const std::string& code);
+// The launcher's Challenge: invite that player once this player's lobby is open on the select (--invite-code).
+void invite_when_open(const std::string& code);
+void public_when_open(int want);   // 1 2v2, 2 3v3, 3 free-for-all: this host's Lobby goes on the board once open
+void join_on_open_tick();   // from the Lobby's own tick
 }  // namespace slippi::arena
